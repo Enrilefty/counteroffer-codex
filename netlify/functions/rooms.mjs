@@ -256,7 +256,7 @@ export class SupabaseRestStore {
 
   async showcaseRooms() {
     const { rows } = await this.request(ROOMS_TABLE, {
-      state: 'cs.{"practice":true,"showcase":true,"phase":"accepted","winner":{"isDemo":true}}',
+      state: 'cs.{"practice":true,"showcase":true,"phase":"accepted","liveSeller":null,"winner":{"isDemo":true}}',
       order: 'created_at.desc',
       limit: '8',
       select: 'id,state',
@@ -374,7 +374,8 @@ async function handleGet(request, store, clock) {
     const entries = typeof store.showcaseRooms === 'function' ? await store.showcaseRooms() : [];
     const now = getNow(clock);
     return jsonResponse({ rooms: entries
-      .filter(({ state }) => state.practice === true && state.showcase === true && state.phase === 'accepted' && state.winner?.isDemo === true)
+      .filter(({ state }) => state.practice === true && state.showcase === true && state.phase === 'accepted' &&
+        state.liveSeller === null && state.winner?.isDemo === true)
       .map(({ id, state }) => visibleRoom(id, state, 'spectator', 0, now)) });
   }
   const id = getUuid(url.searchParams.get('id'), 'id');
@@ -588,6 +589,7 @@ async function handleNegotiate(body, store, deps) {
   }).sort(priceOrder);
 
   const leader = ranked[0];
+  let wonOnLastLook = false;
   if (leader && bestFit.fit >= 2 && bestFit.fit > leader.fit && typeof round.lastChance === 'function') {
     const seller = bestFit.seller;
     appendEvent(state, 'Last look', `${seller.name} gets one chance to match the leading offer of ${moneyText(leader.amount)}.`, roundAt);
@@ -596,6 +598,7 @@ async function handleNegotiate(body, store, deps) {
     const amount = reply?.amount;
     if (eligibleAmount(amount, seller, opening, leader.amount, state.budget)) {
       ranked.unshift({ key: seller.key, name: seller.name, amount, isDemo: seller.isDemo, fit: bestFit.fit });
+      wonOnLastLook = true;
       appendEvent(state, seller.name + ' AI', moneyText(amount) + ' revised offer. ' +
         validatedLine(reply.line, 'I can revise the quote for the stated scope.'), getNow(deps.clock));
     } else {
@@ -605,8 +608,9 @@ async function handleNegotiate(body, store, deps) {
 
   state.winner = ranked[0] ?? null;
   const finishedAt = getNow(deps.clock);
+  const reason = wonOnLastLook ? ' The strongest skill match met or beat the leading rate.' : '';
   appendEvent(state, 'Round result', state.winner
-    ? state.winner.name + ' led with ' + moneyText(state.winner.amount) + '. Confirmation is required.'
+    ? state.winner.name + ' led with ' + moneyText(state.winner.amount) + '.' + reason + ' Confirmation is required.'
     : 'No final offer qualified for this round.', finishedAt);
   const updated = await updateState(store, claimed.row, state);
   const viewers = await store.countActiveViewers(id, cutoffAt(finishedAt));

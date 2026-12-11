@@ -158,15 +158,20 @@ test('stage feed serializes only curated fictional accepted demo rooms and never
   const fixture = await create('Curated sample', true);
   const privateRoom = await create('Ordinary room', false);
   const unlisted = await create('Unlisted practice', true);
+  const humanPractice = await create('Invited bidder practice', true);
   await post(handler, { action: 'counter', id: fixture.room.id, token: fixture.token, amount: 900 });
   await post(handler, { action: 'accept', id: fixture.room.id, token: fixture.token });
   store.rooms.get(fixture.room.id).state.showcase = true;
+  await post(handler, { action: 'join', id: humanPractice.room.id, name: 'Human bidder test', floor: 940, ask: 1110 });
+  await post(handler, { action: 'counter', id: humanPractice.room.id, token: humanPractice.token, amount: 900 });
+  await post(handler, { action: 'accept', id: humanPractice.room.id, token: humanPractice.token });
+  store.rooms.get(humanPractice.room.id).state.showcase = true;
   store.showcaseRooms = async () => [...store.rooms.values()];
   const data = await json(await handler(new Request('https://counteroffer.test/.netlify/functions/rooms?showcase=1')));
   assert.deepEqual(data.rooms.map((room) => room.id), [fixture.room.id]);
   assert.equal(data.rooms[0].role, 'spectator');
   assert.equal(data.rooms[0].canAccept, false);
-  assert.doesNotMatch(JSON.stringify(data), /budget|floor|TokenHash|Ordinary room|Unlisted practice/);
+  assert.doesNotMatch(JSON.stringify(data), /budget|floor|TokenHash|Ordinary room|Unlisted practice|Human bidder test/);
   assert.ok([privateRoom, unlisted].every(({ token }) => !JSON.stringify(data).includes(token)));
 });
 

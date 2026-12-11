@@ -27,7 +27,7 @@ export class CounterofferPostgresStore {
   async showcaseRooms() {
     const { rows } = await this.pool.query(
       `select id, state from public.codex_rooms
-       where state @> '{"practice":true,"showcase":true,"phase":"accepted","winner":{"isDemo":true}}'::jsonb
+       where state @> '{"practice":true,"showcase":true,"phase":"accepted","liveSeller":null,"winner":{"isDemo":true}}'::jsonb
        order by created_at desc limit 8`,
     );
     return rows;
