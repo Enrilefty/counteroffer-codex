@@ -1,0 +1,530 @@
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+
+const ROOMS_TABLE = 'codex_rooms';
+const VISITORS_TABLE = 'codex_room_visitors';
+const MAX_BODY_BYTES = 4096;
+const MAX_TITLE_LENGTH = 180;
+const MAX_NAME_LENGTH = 48;
+const MAX_MONEY_DOLLARS = 1_000_000;
+const VIEWER_TTL_MS = 45_000;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
+const URL_PATTERN = /(?:https?:\/\/|www\.)/i;
+const EMAIL_PATTERN = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i;
+const PHONE_PATTERN = /\+?(?:\d[\s().-]?){6,}\d/;
+const MARKUP_PATTERN = /<[^>]*>/;
+const ABUSIVE_PATTERN = /\b(?:fuck(?:er|ing|ed|s)?|shit|bitch|cunt|asshole|motherfucker|nigger|nigga|faggot|retard)\b/i;
+
+class ApiError extends Error {
+  constructor(status, code) {
+    super(code);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+class StoreError extends Error {
+  constructor(code = 'storage_error') {
+    super(code);
+    this.code = code;
+  }
+}
+
+function jsonResponse(value, status = 200) {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    },
+  });
+}
+
+function errorResponse(status, code) {
+  return jsonResponse({ error: code }, status);
+}
+
+function getUuid(value, field) {
+  if (typeof value !== 'string' || !UUID_PATTERN.test(value)) {
+    throw new ApiError(400, 'invalid_' + field);
+  }
+  return value.toLowerCase();
+}
+
+function getToken(value) {
+  if (typeof value !== 'string' || !TOKEN_PATTERN.test(value)) {
+    throw new ApiError(401, 'invalid_token');
+  }
+  return value;
+}
+
+function hashToken(token) {
+  return createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+function tokenMatches(token, expectedHash) {
+  if (!token || typeof expectedHash !== 'string' || !/^[a-f0-9]{64}$/i.test(expectedHash)) return false;
+  const actual = Buffer.from(hashToken(token), 'hex');
+  const expected = Buffer.from(expectedHash, 'hex');
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function requireExactKeys(value, keys) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new ApiError(400, 'invalid_body');
+  }
+  const allowed = new Set(keys);
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) throw new ApiError(400, 'unexpected_field');
+  }
+}
+
+function getText(value, field, maxLength, { optional = false, fallback = '' } = {}) {
+  if (value === undefined && optional) return fallback;
+  if (typeof value !== 'string') throw new ApiError(400, 'invalid_' + field);
+  const text = value.normalize('NFKC').trim().replace(/\s+/g, ' ');
+  if (optional && text.length === 0) return fallback;
+  if (text.length === 0 || text.length > maxLength || /[\u0000-\u001f\u007f]/.test(value)) {
+    throw new ApiError(400, 'invalid_' + field);
+  }
+  if (URL_PATTERN.test(text) || EMAIL_PATTERN.test(text) || PHONE_PATTERN.test(text) || MARKUP_PATTERN.test(text)) {
+    throw new ApiError(400, 'contact_details_or_links_not_allowed');
+  }
+  if (ABUSIVE_PATTERN.test(text)) throw new ApiError(400, 'invalid_' + field);
+  return text;
+}
+
+function getMoney(value, field) {
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_MONEY_DOLLARS) {
+    throw new ApiError(400, 'invalid_' + field);
+  }
+  return value;
+}
+
+function moneyText(amount) {
+  return '$' + amount.toLocaleString('en-US');
+}
+
+function makeDemoSellers(budget) {
+  const firstAsk = Math.min(MAX_MONEY_DOLLARS, budget + Math.max(10, Math.ceil(budget * 0.1)));
+  const secondAsk = Math.min(MAX_MONEY_DOLLARS, budget + Math.max(20, Math.ceil(budget * 0.22)));
+  return [
+    {
+      key: 'demo-a',
+      name: 'Demo bidder A',
+      ask: firstAsk,
+      floor: Math.max(1, Math.floor(budget * 0.7)),
+      isDemo: true,
+    },
+    {
+      key: 'demo-b',
+      name: 'Demo bidder B',
+      ask: secondAsk,
+      floor: Math.max(1, Math.ceil(budget * 0.8)),
+      isDemo: true,
+    },
+  ];
+}
+
+function visibleRoom(id, state, role, viewers) {
+  const accepted = state.phase === 'accepted';
+  const isBuyer = role === 'buyer';
+  const savings = accepted && !state.practice && isBuyer
+    ? Math.max(0, state.budget - state.winner.amount)
+    : 0;
+
+  return {
+    id,
+    title: state.title,
+    buyerName: state.buyerName,
+    practice: state.practice,
+    phase: state.phase,
+    role,
+    offers: state.sellers.map((seller) => ({
+      name: seller.name,
+      amount: seller.ask,
+      isDemo: seller.isDemo,
+    })),
+    events: state.events.map(({ label, text }) => ({ label, text })),
+    winner: state.winner
+      ? { name: state.winner.name, amount: state.winner.amount, isDemo: state.winner.isDemo }
+      : null,
+    savings,
+    viewers,
+  };
+}
+
+function roleForToken(state, token) {
+  if (!token || !TOKEN_PATTERN.test(token)) return 'spectator';
+  if (tokenMatches(token, state.buyerTokenHash)) return 'buyer';
+  if (state.liveSeller && tokenMatches(token, state.liveSeller.tokenHash)) return 'seller';
+  return 'spectator';
+}
+
+function appendEvent(state, label, text, now) {
+  state.events.push({ label, text, at: now.toISOString() });
+  if (state.events.length > 24) state.events.splice(0, state.events.length - 24);
+}
+
+function makeToken() {
+  return randomBytes(32).toString('base64url');
+}
+
+function makeRestStore(env, fetchImpl) {
+  return new SupabaseRestStore(env, fetchImpl);
+}
+
+export class SupabaseRestStore {
+  constructor(env = process.env, fetchImpl = globalThis.fetch) {
+    const rawUrl = env.SUPABASE_URL;
+    const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY;
+    if (typeof rawUrl !== 'string' || typeof serviceKey !== 'string' || serviceKey.length < 16) {
+      throw new StoreError('storage_config');
+    }
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new StoreError('storage_config');
+    }
+    const localHosts = new Set(['localhost', '127.0.0.1', '::1']);
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && localHosts.has(parsed.hostname))) {
+      throw new StoreError('storage_config');
+    }
+    if (typeof fetchImpl !== 'function') throw new StoreError('storage_config');
+    this.baseUrl = parsed.origin.replace(/\/$/, '') + '/rest/v1';
+    this.serviceKey = serviceKey;
+    this.fetchImpl = fetchImpl;
+  }
+
+  async request(table, params, { method = 'GET', body, prefer, range } = {}) {
+    const url = new URL(this.baseUrl + '/' + table);
+    for (const [key, value] of Object.entries(params ?? {})) url.searchParams.set(key, value);
+    const headers = {
+      apikey: this.serviceKey,
+      accept: 'application/json',
+    };
+    if (!this.serviceKey.startsWith('sb_secret_')) {
+      headers.authorization = 'Bearer ' + this.serviceKey;
+    }
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    if (prefer) headers.prefer = prefer;
+    if (range) headers.range = range;
+    let response;
+    try {
+      response = await this.fetchImpl(url, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch {
+      throw new StoreError('storage_unavailable');
+    }
+    if (!response.ok) throw new StoreError('storage_error');
+    if (response.status === 204) return { rows: [], count: null };
+    let rows;
+    try {
+      rows = await response.json();
+    } catch {
+      throw new StoreError('storage_error');
+    }
+    if (!Array.isArray(rows)) throw new StoreError('storage_error');
+    const contentRange = response.headers.get('content-range');
+    const match = typeof contentRange === 'string' ? contentRange.match(/\/(\d+|\*)$/) : null;
+    return { rows, count: match && match[1] !== '*' ? Number(match[1]) : null };
+  }
+
+  async getRoom(id) {
+    const { rows } = await this.request(ROOMS_TABLE, {
+      id: 'eq.' + id,
+      select: 'id,state,revision',
+    });
+    return rows[0] ?? null;
+  }
+
+  async createRoom(id, state) {
+    const { rows } = await this.request(ROOMS_TABLE, { select: 'id,state,revision' }, {
+      method: 'POST',
+      body: { id, state, revision: 1 },
+      prefer: 'return=representation',
+    });
+    if (!rows[0]) throw new StoreError('storage_error');
+    return rows[0];
+  }
+
+  async compareAndSwapRoom(id, expectedRevision, state) {
+    const { rows } = await this.request(ROOMS_TABLE, {
+      id: 'eq.' + id,
+      revision: 'eq.' + expectedRevision,
+      select: 'id,state,revision',
+    }, {
+      method: 'PATCH',
+      body: { state, revision: expectedRevision + 1 },
+      prefer: 'return=representation',
+    });
+    return rows[0] ?? null;
+  }
+
+  async touchViewer(roomId, viewerId, lastSeen) {
+    await this.request(VISITORS_TABLE, { on_conflict: 'room_id,viewer_id' }, {
+      method: 'POST',
+      body: { room_id: roomId, viewer_id: viewerId, last_seen: lastSeen },
+      prefer: 'resolution=merge-duplicates,return=minimal',
+    });
+  }
+
+  async removeStaleViewers(roomId, cutoff) {
+    await this.request(VISITORS_TABLE, {
+      room_id: 'eq.' + roomId,
+      last_seen: 'lt.' + cutoff,
+    }, { method: 'DELETE', prefer: 'return=minimal' });
+  }
+
+  async countActiveViewers(roomId, cutoff) {
+    const { rows, count } = await this.request(VISITORS_TABLE, {
+      room_id: 'eq.' + roomId,
+      last_seen: 'gte.' + cutoff,
+      select: 'viewer_id',
+    }, { prefer: 'count=exact', range: '0-0' });
+    if (count !== null) return count;
+    return rows.length;
+  }
+}
+
+async function readBody(request) {
+  const declaredLength = Number(request.headers.get('content-length'));
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+    throw new ApiError(413, 'body_too_large');
+  }
+  const contentType = request.headers.get('content-type') ?? '';
+  if (!/^application\/json(?:\s*;|$)/i.test(contentType)) throw new ApiError(415, 'json_required');
+  let raw;
+  try {
+    raw = await request.text();
+  } catch {
+    throw new ApiError(400, 'invalid_body');
+  }
+  if (Buffer.byteLength(raw, 'utf8') > MAX_BODY_BYTES) throw new ApiError(413, 'body_too_large');
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new ApiError(400, 'invalid_json');
+  }
+}
+
+function storageFor({ store, env, fetchImpl }) {
+  if (store) return store;
+  return makeRestStore(env, fetchImpl);
+}
+
+function getNow(clock) {
+  const value = clock();
+  const date = value instanceof Date ? value : new Date(value);
+  if (!Number.isFinite(date.getTime())) throw new StoreError('clock_error');
+  return date;
+}
+
+function cutoffAt(now) {
+  return new Date(now.getTime() - VIEWER_TTL_MS).toISOString();
+}
+
+function buyerTokenFor(state, token) {
+  return tokenMatches(token, state.buyerTokenHash);
+}
+
+async function updateState(store, row, state) {
+  const updated = await store.compareAndSwapRoom(row.id, row.revision, state);
+  if (!updated) throw new ApiError(409, 'room_changed');
+  return updated;
+}
+
+function selectWinner(state, amount) {
+  const matches = state.sellers
+    .filter((seller) => amount >= seller.floor && amount <= seller.ask)
+    .sort((a, b) => a.ask - b.ask || Number(a.isDemo) - Number(b.isDemo) || a.key.localeCompare(b.key));
+  return matches[0] ?? null;
+}
+
+async function handleGet(request, store, clock) {
+  const url = new URL(request.url);
+  const id = getUuid(url.searchParams.get('id'), 'id');
+  const viewerId = getUuid(url.searchParams.get('viewer'), 'viewer');
+  const row = await store.getRoom(id);
+  if (!row) throw new ApiError(404, 'room_not_found');
+
+  const now = getNow(clock);
+  const cutoff = cutoffAt(now);
+  await store.touchViewer(id, viewerId, now.toISOString());
+  await store.removeStaleViewers(id, cutoff);
+  const viewers = await store.countActiveViewers(id, cutoff);
+  const token = request.headers.get('x-room-token');
+  return jsonResponse({ room: visibleRoom(id, row.state, roleForToken(row.state, token), viewers) });
+}
+
+async function handleCreate(body, store, deps) {
+  requireExactKeys(body, ['action', 'title', 'name', 'budget', 'practice']);
+  if (body.action !== 'create') throw new ApiError(400, 'invalid_action');
+  const title = getText(body.title, 'title', MAX_TITLE_LENGTH);
+  const buyerName = getText(body.name, 'name', MAX_NAME_LENGTH, { optional: true, fallback: 'Buyer' });
+  const budget = getMoney(body.budget, 'budget');
+  if (body.practice !== undefined && typeof body.practice !== 'boolean') {
+    throw new ApiError(400, 'invalid_practice');
+  }
+  const practice = body.practice ?? false;
+  const buyerToken = deps.tokenFactory();
+  const now = getNow(deps.clock);
+  const id = deps.idFactory().toLowerCase();
+  const state = {
+    title,
+    buyerName,
+    practice,
+    budget,
+    phase: 'open',
+    counterUsed: false,
+    buyerTokenHash: hashToken(buyerToken),
+    liveSeller: null,
+    sellers: makeDemoSellers(budget),
+    events: [],
+    winner: null,
+  };
+  appendEvent(state, 'Room opened', buyerName + ' opened a negotiation room. Two demo bidders are ready.', now);
+  const row = await store.createRoom(id, state);
+  return jsonResponse({ room: visibleRoom(row.id, row.state, 'buyer', 0), token: buyerToken }, 201);
+}
+
+async function handleJoin(body, store, deps) {
+  requireExactKeys(body, ['action', 'id', 'name', 'floor', 'ask']);
+  if (body.action !== 'join') throw new ApiError(400, 'invalid_action');
+  const id = getUuid(body.id, 'id');
+  const name = getText(body.name, 'name', MAX_NAME_LENGTH, { optional: true, fallback: 'Seller' });
+  const floor = getMoney(body.floor, 'floor');
+  const ask = getMoney(body.ask, 'ask');
+  if (floor > ask) throw new ApiError(400, 'floor_above_ask');
+
+  const row = await store.getRoom(id);
+  if (!row) throw new ApiError(404, 'room_not_found');
+  const state = structuredClone(row.state);
+  if (state.phase !== 'open' || state.counterUsed) throw new ApiError(409, 'room_not_open');
+  if (state.liveSeller) throw new ApiError(409, 'seller_slot_taken');
+
+  const sellerToken = deps.tokenFactory();
+  state.liveSeller = { key: 'live', name, ask, floor, tokenHash: hashToken(sellerToken) };
+  state.sellers.push({ key: 'live', name, ask, floor, isDemo: false });
+  appendEvent(state, 'Seller joined', name + ' joined with a private minimum and a public ask.', getNow(deps.clock));
+  const updated = await updateState(store, row, state);
+  const viewers = await store.countActiveViewers(updated.id, cutoffAt(getNow(deps.clock)));
+  return jsonResponse({ room: visibleRoom(updated.id, updated.state, 'seller', viewers), token: sellerToken }, 200);
+}
+
+async function handleCounter(body, store, deps) {
+  requireExactKeys(body, ['action', 'id', 'token', 'amount']);
+  if (body.action !== 'counter') throw new ApiError(400, 'invalid_action');
+  const id = getUuid(body.id, 'id');
+  const token = getToken(body.token);
+  const amount = getMoney(body.amount, 'amount');
+  const row = await store.getRoom(id);
+  if (!row) throw new ApiError(404, 'room_not_found');
+  if (!buyerTokenFor(row.state, token)) throw new ApiError(403, 'buyer_token_required');
+  if (row.state.counterUsed) throw new ApiError(409, 'counter_already_submitted');
+  if (row.state.phase !== 'open') throw new ApiError(409, 'room_not_open');
+  if (amount > row.state.budget) throw new ApiError(400, 'amount_exceeds_budget');
+
+  const state = structuredClone(row.state);
+  state.counterUsed = true;
+  state.counterAmount = amount;
+  state.phase = 'offered';
+  const selected = selectWinner(state, amount);
+  state.winner = selected
+    ? { key: selected.key, name: selected.name, amount, isDemo: selected.isDemo }
+    : null;
+  if (selected) {
+    appendEvent(
+      state,
+      'Buyer counter',
+      'The buyer proposed ' + moneyText(amount) + '. Only ' + selected.name + ' can confirm these terms.',
+      getNow(deps.clock),
+    );
+  } else {
+    appendEvent(
+      state,
+      'No match',
+      'The buyer proposed ' + moneyText(amount) + ', but no bidder matched the terms. This room has no further counter attempts.',
+      getNow(deps.clock),
+    );
+  }
+  const updated = await updateState(store, row, state);
+  const viewers = await store.countActiveViewers(updated.id, cutoffAt(getNow(deps.clock)));
+  return jsonResponse({ room: visibleRoom(updated.id, updated.state, 'buyer', viewers) });
+}
+
+async function handleAccept(body, store, deps) {
+  requireExactKeys(body, ['action', 'id', 'token']);
+  if (body.action !== 'accept') throw new ApiError(400, 'invalid_action');
+  const id = getUuid(body.id, 'id');
+  const token = getToken(body.token);
+  const row = await store.getRoom(id);
+  if (!row) throw new ApiError(404, 'room_not_found');
+  const current = row.state;
+  if (current.phase !== 'offered' || !current.winner) throw new ApiError(409, 'no_winner');
+
+  const authorized = current.winner.isDemo
+    ? buyerTokenFor(current, token)
+    : Boolean(current.liveSeller && current.liveSeller.key === current.winner.key &&
+      tokenMatches(token, current.liveSeller.tokenHash));
+  if (!authorized) throw new ApiError(403, 'winner_token_required');
+
+  const state = structuredClone(current);
+  state.phase = 'accepted';
+  state.acceptedAt = getNow(deps.clock).toISOString();
+  if (state.winner.isDemo) {
+    appendEvent(
+      state,
+      'Demo acceptance',
+      state.winner.name + ' was marked accepted by ' + state.buyerName + ' for this simulation; no real seller confirmed.',
+      new Date(state.acceptedAt),
+    );
+  } else {
+    appendEvent(
+      state,
+      'Seller accepted',
+      state.winner.name + ' accepted at ' + moneyText(state.winner.amount) + '.',
+      new Date(state.acceptedAt),
+    );
+  }
+  const updated = await updateState(store, row, state);
+  const role = state.winner.isDemo ? 'buyer' : 'seller';
+  const viewers = await store.countActiveViewers(updated.id, cutoffAt(getNow(deps.clock)));
+  return jsonResponse({ room: visibleRoom(updated.id, updated.state, role, viewers) });
+}
+
+export function createRoomsHandler({ store, env = process.env, fetchImpl = globalThis.fetch, idFactory = randomUUID, tokenFactory = makeToken, clock = () => new Date() } = {}) {
+  return async function roomsHandler(request, _context) {
+    if (!(request instanceof Request)) return errorResponse(400, 'invalid_request');
+    const method = request.method.toUpperCase();
+    if (method === 'OPTIONS') return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
+    if (method !== 'GET' && method !== 'POST') return errorResponse(405, 'method_not_allowed');
+
+    try {
+      const activeStore = storageFor({ store, env, fetchImpl });
+      if (method === 'GET') return await handleGet(request, activeStore, clock);
+      const body = await readBody(request);
+      if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.action !== 'string') {
+        throw new ApiError(400, 'invalid_body');
+      }
+      const deps = { idFactory, tokenFactory, clock };
+      if (body.action === 'create') return await handleCreate(body, activeStore, deps);
+      if (body.action === 'join') return await handleJoin(body, activeStore, deps);
+      if (body.action === 'counter') return await handleCounter(body, activeStore, deps);
+      if (body.action === 'accept') return await handleAccept(body, activeStore, deps);
+      throw new ApiError(400, 'invalid_action');
+    } catch (error) {
+      if (error instanceof ApiError) return errorResponse(error.status, error.code);
+      if (error instanceof StoreError) return errorResponse(503, 'storage_unavailable');
+      return errorResponse(500, 'internal_error');
+    }
+  };
+}
+
+export default createRoomsHandler();
