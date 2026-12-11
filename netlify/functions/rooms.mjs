@@ -158,7 +158,7 @@ function visibleRoom(id, state, role, viewers, now = new Date()) {
     negotiating,
     negotiationMode: state.negotiationMode ?? null,
     bidderResult: bidderLost ? (state.winner
-      ? `${state.winner.name} led this round at ${moneyText(state.winner.amount)}. The ledger shows the competing quotes.`
+      ? `${state.winner.name} led this round at ${moneyText(state.winner.amount)}. ${state.bidderLossReason || 'The ledger shows the competing quotes.'}`
       : 'No final offer qualified in this round. The ledger shows how it ended.') : '',
     savings,
     viewers,
@@ -496,7 +496,8 @@ async function handleCounter(body, store, deps) {
 }
 
 function validatedLine(value, fallback) {
-  if (typeof value !== 'string' || /[\p{N}\p{Cf}$]/u.test(value)) return fallback;
+  if (typeof value !== 'string' || /[\p{N}\p{Cf}$]/u.test(value) ||
+      /\b(?:budget|floor|ceiling|private limit|(?:buyer|seller)['’]?s?\s+(?:maximum|minimum))\b/i.test(value)) return fallback;
   try {
     return getText(value, 'agent_line', 220);
   } catch {
@@ -607,6 +608,12 @@ async function handleNegotiate(body, store, deps) {
   }
 
   state.winner = ranked[0] ?? null;
+  if (live && state.winner && state.winner.key !== live.seller.key) {
+    const liveQuote = ranked.find(({ key }) => key === live.seller.key);
+    state.bidderLossReason = liveQuote
+      ? (state.winner.amount < liveQuote.amount ? 'The selected bid was lower.' : 'The selected bidder had stronger skill fit at the same rate.')
+      : 'Your bidder did not put forward an eligible quote.';
+  }
   const finishedAt = getNow(deps.clock);
   const reason = wonOnLastLook ? ' The strongest skill match met or beat the leading rate.' : '';
   appendEvent(state, 'Round result', state.winner

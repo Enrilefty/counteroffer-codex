@@ -132,7 +132,7 @@ test('best skill match gets a final counter using public terms and still cannot 
       return {
         buyer: { amount: 620, line: 'Could we trim the scope?' },
         sellers: { demoA: { amount: 700, fit: 1 }, demoB: { amount: 850, fit: 1 }, demoC: { amount: 830, fit: 2 }, live: { amount: 790, fit: 3 } },
-        lastChance: async (terms) => { lastLookTerms = terms; return { amount: 700, line: 'I can meet that for the agreed scope.' }; },
+        lastChance: async (terms) => { lastLookTerms = terms; return { amount: 700, line: 'I can work within the buyer budget.' }; },
       };
     } });
     const { room, token } = await json(await post(handler, { action: 'create', title: 'Add captions to a product walkthrough', budget: 1267 }));
