@@ -126,6 +126,24 @@ a { color: inherit; }
 .room-index { color: #74877b; font-size: 9px; }
 .copy-button { border: 1px solid #bac8ba; border-radius: 3px; padding: 9px 12px; background: rgba(251,249,243,.76); color: #426254; font-size: 11px; font-weight: 650; cursor: pointer; }
 .copy-button:hover { background: var(--moss-light); }
+.share-dialog { width: min(520px, calc(100vw - 28px)); max-width: none; max-height: calc(100vh - 28px); overflow: auto; padding: 0; border: 1px solid var(--line-dark); border-radius: 6px; color: var(--ink); background: var(--paper-2); box-shadow: 0 20px 70px rgba(12,33,25,.25); }
+.share-dialog::backdrop { background: rgba(17,37,29,.48); backdrop-filter: blur(2px); }
+.share-dialog-card { padding: 22px; }
+.share-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.share-title { margin: 0; font: 400 25px/1.1 var(--serif); letter-spacing: -.025em; }
+.share-close { width: 34px; height: 34px; flex: 0 0 auto; border: 1px solid #d2d4c9; border-radius: 50%; background: transparent; color: #557063; cursor: pointer; font-size: 20px; line-height: 1; }
+.share-close:hover { background: var(--moss-light); }
+.share-copy { max-width: 400px; margin: 9px 0 17px; color: #687d70; font-size: 12px; line-height: 1.5; }
+.share-body { display: grid; grid-template-columns: 178px minmax(0,1fr); align-items: center; gap: 18px; }
+.share-qr-card { min-height: 195px; display: grid; justify-items: center; align-content: center; gap: 9px; padding: 12px; border: 1px solid #e0dfd4; border-radius: 4px; background: #fffef9; }
+.share-qr-image { display: block; width: 150px; height: 150px; image-rendering: pixelated; }
+.share-qr-caption { color: #73877a; font: 8px var(--mono); letter-spacing: .075em; text-align: center; }
+.share-qr-unavailable { width: 150px; height: 150px; display: grid; place-items: center; color: #8f7860; background: #f3f0e5; font: 13px var(--serif); }
+.share-actions { min-width: 0; display: grid; gap: 10px; }
+.share-url-field { gap: 6px; }
+.share-url-field .text-input { min-height: 41px; padding: 0 9px; font-size: 11px; }
+.share-actions .primary-button, .share-actions .outline-button { width: 100%; min-height: 44px; }
+.share-native { color: var(--white); }
 .room-head { position: relative; overflow: hidden; min-height: 185px; margin-bottom: 18px; padding: 28px 34px 26px; color: #f8f3e8; background: var(--ink); border-radius: 5px; display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; }
 .room-head::before { position: absolute; content: ''; width: 330px; height: 330px; right: 12%; top: -226px; border: 1px solid rgba(239,201,107,.24); border-radius: 50%; box-shadow: 0 0 0 22px rgba(239,201,107,.055), 0 0 0 44px rgba(239,201,107,.04); pointer-events: none; }
 .room-head::after { position: absolute; content: ''; width: 6px; height: 6px; right: 35%; top: 54px; border: 1px solid var(--gold); border-radius: 50%; box-shadow: 24px 29px 0 -1px var(--gold); pointer-events: none; }
@@ -254,6 +272,9 @@ a { color: inherit; }
   .room-toolbar { margin-bottom: 15px; }
   .room-index { font-size: 8px; }
   .copy-button { padding: 8px 9px; }
+  .share-dialog-card { padding: 18px; }
+  .share-body { grid-template-columns: 1fr; gap: 13px; }
+  .share-qr-card { min-height: 0; }
   .room-head { min-height: 169px; padding: 22px 21px; flex-direction: column; align-items: flex-start; justify-content: flex-end; gap: 13px; }
   .room-live { position: absolute; top: 16px; right: 15px; font-size: 8px; }
   .room-title { max-width: 100%; padding-right: 8px; font-size: clamp(34px, 9vw, 44px); }

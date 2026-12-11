@@ -497,7 +497,7 @@
     const tools = el('div', 'room-toolbar-right');
     const roomShort = String(state.room.id || state.roomId).slice(0, 8).toUpperCase();
     tools.append(el('span', 'room-index', 'ROOM / ' + roomShort));
-    tools.append(button('Copy room link', 'copy-button', copyRoomLink));
+    tools.append(button('Share room', 'copy-button', openShareSheet));
     toolbar.append(home, tools);
     page.append(toolbar);
     if (state.error) page.append(renderErrorBanner());
@@ -777,23 +777,94 @@
     return banner;
   }
 
-  async function copyRoomLink() {
-    const link = new URL(window.location.href);
-    link.searchParams.set('room', state.roomId);
+  function roomShareUrl(roomId) {
+    return window.location.origin + '/?room=' + encodeURIComponent(String(roomId || ''));
+  }
+
+  function roomShareQrDataUrl(link) {
+    const qr = qrcode(0, 'M');
+    qr.addData(link, 'Byte');
+    qr.make();
+    const svg = qr.createSvgTag({ cellSize: 5, margin: 4, scalable: true, alt: 'QR code for a Counteroffer room link' });
+    return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  }
+
+  function openShareSheet(options) {
+    const settings = options || {};
+    const roomId = state.room && state.room.id || state.roomId;
+    if (!settings.url && !roomId) return showToast('This room does not have a share link yet.');
+    const link = settings.url || roomShareUrl(roomId);
+    const dialog = el('dialog', 'share-dialog');
+    const card = el('div', 'share-dialog-card');
+    const heading = el('h2', 'share-title', settings.title || 'Invite someone to this room');
+    heading.id = 'share-room-title';
+    dialog.setAttribute('aria-labelledby', heading.id);
+    const close = button('×', 'share-close', function () { dialog.close(); });
+    close.setAttribute('aria-label', 'Close share sheet');
+    const head = el('div', 'share-head');
+    head.append(heading, close);
+    card.append(head, el('p', 'share-copy', settings.description || 'Scan the code or send the room link. The share link includes the room ID only; it does not include a buyer or bidder key.'));
+
+    const body = el('div', 'share-body');
+    const qrCard = el('div', 'share-qr-card');
     try {
-      await navigator.clipboard.writeText(link.toString());
+      const image = el('img', 'share-qr-image');
+      image.src = roomShareQrDataUrl(link);
+      image.alt = 'QR code for the public room link';
+      qrCard.append(image, el('span', 'share-qr-caption', settings.caption || 'ROOM LINK · NO ROLE KEY'));
+    } catch (_) {
+      qrCard.append(el('div', 'share-qr-unavailable', 'QR unavailable'), el('span', 'share-qr-caption', 'Copy or share the link instead.'));
+    }
+    const actions = el('div', 'share-actions');
+    const urlLabel = el('label', 'field share-url-field');
+    urlLabel.append(el('span', 'field-label', 'ROOM LINK'));
+    const urlInput = inputField('url', '', 'room-link');
+    urlInput.value = link;
+    urlInput.readOnly = true;
+    urlInput.setAttribute('aria-label', 'Shareable room link without a role key');
+    urlLabel.append(urlInput);
+    actions.append(urlLabel);
+    if (typeof navigator.share === 'function') {
+      actions.append(button('Share from your phone', 'primary-button share-native', async function () {
+        try {
+          await navigator.share({ title: settings.shareTitle || state.room && state.room.title || 'Counteroffer', text: settings.shareText || 'Join this private Counteroffer room.', url: link });
+          if (dialog.open) dialog.close();
+        } catch (error) {
+          if (!error || error.name !== 'AbortError') showToast('Sharing could not open. Copy the room link instead.');
+        }
+      }));
+    }
+    actions.append(button('Copy room link', 'outline-button share-copy-button', function () { copyRoomLink(link); }));
+    body.append(qrCard, actions);
+    card.append(body);
+    dialog.append(card);
+    dialog.addEventListener('click', function (event) { if (event.target === dialog) dialog.close(); });
+    dialog.addEventListener('close', function () { dialog.remove(); }, { once: true });
+    document.body.append(dialog);
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+    else dialog.setAttribute('open', '');
+    close.focus();
+  }
+
+  async function copyRoomLink(link) {
+    const text = link || roomShareUrl(state.room && state.room.id || state.roomId);
+    let copied = false;
+    try {
+      if (!navigator.clipboard || !window.isSecureContext) throw new Error('clipboard_unavailable');
+      await navigator.clipboard.writeText(text);
+      copied = true;
     } catch (_) {
       const fallback = document.createElement('textarea');
-      fallback.value = link.toString();
+      fallback.value = text;
       fallback.setAttribute('readonly', '');
       fallback.style.position = 'fixed';
       fallback.style.opacity = '0';
       document.body.append(fallback);
       fallback.select();
-      const copied = document.execCommand('copy');
+      copied = document.execCommand('copy');
       fallback.remove();
-      if (!copied) return showToast('Copy was blocked. Select the room URL in your address bar.');
     }
+    if (!copied) return showToast('Copy was blocked. Select the room link above.');
     showToast('Room link copied.');
   }
 
