@@ -262,7 +262,7 @@
     create.append(top);
     const form = el('form', 'form-grid');
     const title = inputField('text', 'e.g. Monthly office cleaning', 'title', { required: true, autocomplete: 'organization-title' });
-    const budget = moneyField('TARGET PRICE', '850', 'budget');
+    const budget = moneyField('PRIVATE MAXIMUM', '850', 'budget');
     const name = inputField('text', 'Optional', 'name', { autocomplete: 'name' });
     form.append(labelForInput('WHAT ARE YOU PRICING?', title, 'wide'), budget.wrapper, labelForInput('YOUR NAME', name));
     const submit = button('Open my room', 'primary-button create-submit', null, false);
