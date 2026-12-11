@@ -18,6 +18,11 @@
     replayTimer: null,
     pollTimer: null,
     toastTimer: null,
+    roomSnapshot: '',
+    needsRender: false,
+    polling: false,
+    practiceProfile: null,
+    practiceProfileRoomId: '',
   };
 
   function getViewerId() {
@@ -130,10 +135,16 @@
       options.body = JSON.stringify(params);
     }
     let response;
+    const controller = new AbortController();
+    const requestTimeout = window.setTimeout(function () { controller.abort(); }, 9000);
+    options.signal = controller.signal;
     try {
       response = await fetch(url, options);
     } catch (error) {
+      if (error && error.name === 'AbortError') throw new Error('The rooms service timed out. Try again in a moment.');
       throw new Error('Could not reach the rooms service. The backend may not be configured yet.');
+    } finally {
+      window.clearTimeout(requestTimeout);
     }
     let payload;
     try { payload = await response.json(); } catch (_) { payload = {}; }
@@ -152,9 +163,13 @@
   }
 
   function startRoom(id) {
+    window.clearTimeout(state.replayTimer);
+    state.replaying = false;
+    state.replayIndex = -1;
     state.roomId = id;
     state.room = null;
     state.error = '';
+    state.roomSnapshot = '';
     state.loading = true;
     state.token = readToken(id);
     updateUrl(id, false);
@@ -166,24 +181,35 @@
 
   async function refreshRoom(silent) {
     if (!state.roomId) return;
+    if (state.polling) return;
+    const requestedRoomId = state.roomId;
+    state.polling = true;
     if (!silent) {
       state.loading = true;
       render();
     }
     try {
-      const payload = await request('GET', { id: state.roomId });
+      const payload = await request('GET', { id: requestedRoomId });
       if (!payload.room) throw new Error('The room service returned no room data.');
+      if (requestedRoomId !== state.roomId) return;
+      const snapshot = JSON.stringify(payload.room);
+      const changed = snapshot !== state.roomSnapshot;
+      const recovered = Boolean(state.error);
       state.room = payload.room;
-      if (payload.token) storeAuth(state.roomId, payload.token, payload.room.role);
+      state.roomSnapshot = snapshot;
+      if (payload.token) storeAuth(requestedRoomId, payload.token, payload.room.role);
       state.error = '';
       state.loading = false;
-      if (state.replaying && state.replayIndex >= state.room.events.length) finishReplay();
-      render();
+      if (state.replaying && state.replayIndex >= (Array.isArray(state.room.events) ? state.room.events.length : 0)) finishReplay();
+      if (changed || recovered || !silent) renderRoomSafely();
     } catch (error) {
       state.loading = false;
       state.error = error.message || 'The room could not be loaded.';
-      if (state.room) render();
+      if (state.room) renderRoomSafely();
       else renderRoomError();
+    } finally {
+      state.polling = false;
+      if (requestedRoomId !== state.roomId && state.roomId) refreshRoom(false);
     }
   }
 
@@ -250,7 +276,9 @@
     const divider = el('div', 'entry-divider', 'OR START WITH A SAMPLE');
     const sample = button('', 'sample-card', function () {
       const optionalName = name.value.trim();
-      createRoom({ title: 'Weekend catering pop-up', name: optionalName, budget: 600, practice: true }, sample, 'Building practice room…');
+      state.practiceProfile = null;
+      state.practiceProfileRoomId = '';
+      createRoom({ title: 'Weekend catering pop-up', name: optionalName, budget: 1000, practice: true }, sample, 'Building practice room…');
     });
     sample.append(el('span', 'sample-icon', '↔'));
     const sampleCopy = el('span', 'sample-copy');
@@ -273,9 +301,10 @@
   async function createRoom(data, sourceButton, busyLabel) {
     if (state.busy) return;
     state.busy = true;
-    const oldLabel = sourceButton.textContent;
     sourceButton.disabled = true;
-    sourceButton.textContent = busyLabel;
+    sourceButton.classList.add('is-busy');
+    sourceButton.setAttribute('aria-busy', 'true');
+    sourceButton.setAttribute('aria-label', busyLabel);
     try {
       const payload = await request('POST', Object.assign({ action: 'create' }, data));
       if (!payload.room || !payload.room.id) throw new Error('Room service did not return a room ID.');
@@ -286,7 +315,69 @@
     } catch (error) {
       showToast(error.message || 'Could not create the room.');
       sourceButton.disabled = false;
-      sourceButton.textContent = oldLabel;
+      sourceButton.classList.remove('is-busy');
+      sourceButton.removeAttribute('aria-busy');
+      sourceButton.removeAttribute('aria-label');
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  async function createPracticeWithBidder(profile, sourceButton) {
+    if (state.busy) return;
+    state.busy = true;
+    sourceButton.disabled = true;
+    sourceButton.classList.add('is-busy');
+    sourceButton.setAttribute('aria-busy', 'true');
+    sourceButton.setAttribute('aria-label', 'Opening practice room with your bidder profile…');
+    let roomId = '';
+    let buyerToken = '';
+    let sellerToken = '';
+    let counterPlaced = false;
+    let counterSkipped = false;
+    try {
+      const created = await request('POST', { action: 'create', title: 'Weekend catering pop-up', name: 'Sample buyer', budget: 1000, practice: true });
+      if (!created.room || !created.room.id || !created.token) throw new Error('Practice room did not return its buyer key.');
+      roomId = created.room.id;
+      buyerToken = created.token;
+
+      const joined = await request('POST', { action: 'join', id: roomId, name: profile.name, floor: profile.floor, ask: profile.ask });
+      if (!joined.room || !joined.token) throw new Error('Practice room opened, but the bidder profile could not be posted.');
+      sellerToken = joined.token;
+
+      // The fictional buyer has a fixed $1,000 target and fixed $850 counter; neither depends on the private floor.
+      if (profile.ask > 850) {
+        try {
+          const counter = await request('POST', { action: 'counter', id: roomId, token: buyerToken, amount: 850 });
+          counterPlaced = Boolean(counter.room);
+        } catch (_) {
+          counterSkipped = true;
+        }
+      } else {
+        counterSkipped = true;
+      }
+
+      state.practiceProfile = { name: profile.name, floor: profile.floor, ask: profile.ask };
+      state.practiceProfileRoomId = roomId;
+      storeAuth(roomId, sellerToken, joined.room.role || 'seller');
+      startRoom(roomId);
+      showToast(counterPlaced ? 'Your profile is in. A sample buyer counter is waiting.' : (counterSkipped ? 'Practice room is open with your bidder profile.' : 'Practice room is open.'));
+    } catch (error) {
+      if (roomId && buyerToken) {
+        storeAuth(roomId, sellerToken || buyerToken, sellerToken ? 'seller' : 'buyer');
+        if (sellerToken) {
+          state.practiceProfile = { name: profile.name, floor: profile.floor, ask: profile.ask };
+          state.practiceProfileRoomId = roomId;
+        }
+        startRoom(roomId);
+        showToast(sellerToken ? 'Practice room opened. The counter could not be staged.' : 'Practice room opened, but the bidder profile needs to be posted.');
+      } else {
+        showToast(error.message || 'Could not open the practice room.');
+        sourceButton.disabled = false;
+        sourceButton.classList.remove('is-busy');
+        sourceButton.removeAttribute('aria-busy');
+        sourceButton.removeAttribute('aria-label');
+      }
     } finally {
       state.busy = false;
     }
@@ -315,6 +406,8 @@
     home.type = 'button';
     home.addEventListener('click', function () {
       window.clearInterval(state.pollTimer);
+      window.clearTimeout(state.replayTimer);
+      state.replaying = false;
       state.roomId = '';
       state.room = null;
       state.error = '';
@@ -339,14 +432,14 @@
     if (state.room.phase === 'accepted') {
       sideCol.append(renderAccepted());
       sideCol.append(renderActivity());
-      sideCol.append(renderPracticeNote());
     } else {
-      if (role === 'spectator' && state.room.phase === 'open') sideCol.append(renderJoinBox());
-      else if (role === 'buyer') sideCol.append(renderCounterBox());
+      if (role === 'spectator' && state.room.phase !== 'accepted' && state.room.canJoin === true) sideCol.append(renderJoinBox());
+      else if (role === 'buyer' && state.room.canCounter === true) sideCol.append(renderCounterBox());
       else sideCol.append(renderRoleNote());
-      if (state.room.phase === 'offered' && role !== 'spectator') sideCol.append(renderAcceptBox());
+      if (state.room.phase === 'offered' && role !== 'spectator' && state.room.canAccept === true) sideCol.append(renderAcceptBox());
       sideCol.append(renderActivity());
-      if (role !== 'buyer' && state.room.phase === 'open') sideCol.append(renderPracticeNote());
+      const stageSize = Array.isArray(state.room.offers) ? state.room.offers.length : 0;
+      if (role !== 'buyer' && stageSize < 2) sideCol.append(renderPracticeNote());
     }
     columns.append(mainCol, sideCol);
     page.append(columns);
@@ -363,10 +456,11 @@
     const meta = el('div', 'room-meta');
     meta.append(el('span', 'room-meta-chip', roleLabel(room)));
     if (room.practice) meta.append(el('span', 'room-meta-chip practice', 'PRACTICE · SIMULATED TERMS'));
-    if (Number.isFinite(Number(room.viewers))) meta.append(el('span', 'room-meta-chip', 'ABOUT ' + Number(room.viewers) + ' HERE'));
-    head.append(content, el('div', 'room-live')); 
-    head.lastChild.append(el('span', 'status-pip'), el('span', '', room.phase === 'accepted' ? 'AGREED' : (state.error ? 'RECONNECTING' : 'LIVE')));
+    if (isNumericValue(room.viewers)) meta.append(el('span', 'room-meta-chip', 'ABOUT ' + Number(room.viewers) + ' HERE'));
     content.append(meta);
+    const live = el('div', 'room-live' + (state.error ? ' reconnecting' : ''));
+    live.append(el('span', 'status-pip'), el('span', '', room.phase === 'accepted' ? 'AGREED' : (state.error ? 'RECONNECTING' : 'LIVE')));
+    head.append(content, live);
     return head;
   }
 
@@ -420,18 +514,20 @@
     submit.append(el('span', 'button-arrow', '↗'));
     actions.append(submit);
     const practice = button('Practice first with this profile →', 'practice-action', function () {
-      createRoom({ title: 'Weekend catering pop-up', name: name.value.trim(), budget: positiveInteger(floor.input.value) || 600, practice: true }, practice, 'Opening practice…');
+      if (positiveInteger(floor.input.value) > positiveInteger(ask.input.value)) return showToast('Your floor cannot be higher than your opening ask.');
+      createPracticeWithBidder({ name: name.value.trim(), floor: positiveInteger(floor.input.value), ask: positiveInteger(ask.input.value) }, practice);
     }, true);
     practice.dataset.practice = 'true';
     actions.append(practice);
     form.append(actions, el('p', 'form-hint', 'Your floor stays private. Only your opening ask appears in the room.'));
     [name, floor.input, ask.input].forEach(function (input) {
-      input.addEventListener('input', function () { practice.disabled = !(name.value.trim() && positiveInteger(floor.input.value) && positiveInteger(ask.input.value)); });
+      input.addEventListener('input', function () { practice.disabled = !(name.value.trim() && positiveInteger(floor.input.value) && positiveInteger(ask.input.value) && positiveInteger(floor.input.value) <= positiveInteger(ask.input.value)); });
     });
     form.addEventListener('submit', async function (event) {
       event.preventDefault();
       if (state.busy) return;
       if (!name.value.trim() || !positiveInteger(floor.input.value) || !positiveInteger(ask.input.value)) return;
+      if (positiveInteger(floor.input.value) > positiveInteger(ask.input.value)) return showToast('Your floor cannot be higher than your opening ask.');
       state.busy = true;
       toggleButton(submit, true, 'Joining the room…');
       try {
@@ -472,6 +568,8 @@
     const note = el('section', 'role-note panel');
     if (roleOf(state.room) === 'seller') {
       note.append(el('h2', 'note-title', 'You are in the room.'), el('p', '', 'Your rate is visible to the buyer. Watch for a counter, then confirm the agreement if it works for you.'), el('span', 'note-tag', 'BIDDER VIEW'));
+    } else if (roleOf(state.room) === 'buyer') {
+      note.append(el('h2', 'note-title', 'Waiting for an opening rate.'), el('p', '', 'A bidder needs to post a rate before you can send a counter.'), el('span', 'note-tag', 'BUYER VIEW'));
     } else {
       note.append(el('h2', 'note-title', 'Room is in motion.'), el('p', '', 'You are viewing this room. Ask the buyer for an invite if you want to take part in the negotiation.'), el('span', 'note-tag', 'SPECTATOR VIEW'));
     }
@@ -480,7 +578,13 @@
 
   function renderAcceptBox() {
     const box = el('section', 'accept-panel panel');
-    box.append(el('p', 'panel-kicker', 'AGREEMENT READY'), el('h2', 'panel-title', 'Confirm the current rate'), el('p', '', 'If this is the number you both want, confirm it to close the room.'));
+    box.append(el('p', 'panel-kicker', 'AGREEMENT READY'), el('h2', 'panel-title', 'Confirm the current rate'));
+    if (isNumericValue(state.room.counterAmount)) {
+      const counter = el('div', 'counter-current');
+      counter.append(el('span', 'tiny-label', 'BUYER COUNTER'), el('strong', '', fmtMoney(state.room.counterAmount)));
+      box.append(counter);
+    }
+    box.append(el('p', '', 'If this is the number you both want, confirm it to close the room.'));
     const submit = button('Confirm this agreement', 'primary-button', async function () {
       if (state.busy) return;
       await submitAction({ action: 'accept', id: state.roomId, token: state.token || readToken(state.roomId) }, submit, 'Confirming…', 'Agreement confirmed.');
@@ -496,16 +600,18 @@
     const panel = el('section', 'accepted-panel panel');
     panel.append(el('p', 'panel-kicker', 'AGREEMENT CONFIRMED'), el('h2', '', 'That’s a deal.'), el('div', 'accepted-rate', fmtMoney(winner.amount)));
     panel.append(el('div', 'accepted-name', winner.name ? 'WITH ' + winner.name.toUpperCase() : 'THE RATE IS LOCKED IN'));
-    if (room.practice && Number.isFinite(Number(room.savings))) panel.append(el('div', 'saving-chip', fmtMoney(room.savings) + ' SIMULATED SAVING'));
+    if (isNumericValue(room.savings)) panel.append(el('div', 'saving-chip', fmtMoney(room.savings) + (room.practice ? ' SIMULATED SAVING' : ' SAVINGS VS OPENING ASK')));
     const controls = el('div', 'replay-controls');
     if (state.replaying) {
       controls.append(button('Skip replay', 'outline-button', function () { finishReplay(); renderRoom(); }));
     } else {
       controls.append(button('Replay the room', 'outline-button', startReplay));
     }
-    panel.append(controls, button('Try a practice room →', 'practice-after', function () {
-      createRoom({ title: 'Weekend catering pop-up', name: state.room.buyerName || '', budget: 600, practice: true }, panel.lastChild, 'Opening practice…');
-    }));
+    const practiceButton = button(state.practiceProfileRoomId === state.roomId ? 'Run the same bidder practice →' : 'Try a practice room →', 'practice-after', function () {
+      if (state.practiceProfile && state.practiceProfileRoomId === state.roomId) createPracticeWithBidder(state.practiceProfile, practiceButton);
+      else createRoom({ title: 'Weekend catering pop-up', name: 'Sample buyer', budget: 1000, practice: true }, practiceButton, 'Opening practice…');
+    });
+    panel.append(controls, practiceButton);
     return panel;
   }
 
@@ -513,7 +619,7 @@
     const note = el('section', 'role-note panel');
     note.append(el('h2', 'note-title', 'Room still warming up?'), el('p', '', 'Try a fictional practice room while the first rates come in. The sample is clearly marked and stays simulated.'), button('Open a practice room →', 'practice-after', function () {
       const name = state.room.buyerName || '';
-      createRoom({ title: 'Weekend catering pop-up', name: name, budget: 600, practice: true }, note.lastChild, 'Opening practice…');
+      createRoom({ title: 'Weekend catering pop-up', name: 'Sample buyer', budget: 1000, practice: true }, note.lastChild, 'Opening practice…');
     }));
     return note;
   }
@@ -632,6 +738,21 @@
     window.clearTimeout(state.replayTimer);
     state.replaying = false;
     state.replayIndex = -1;
+    renderRoom();
+  }
+
+  function isNumericValue(value) {
+    return value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value));
+  }
+
+  function renderRoomSafely() {
+    const active = document.activeElement;
+    if (app.contains(active) && active && /^(INPUT|TEXTAREA)$/.test(active.tagName)) {
+      state.needsRender = true;
+      return;
+    }
+    state.needsRender = false;
+    renderRoom();
   }
 
   function render() {
@@ -644,8 +765,11 @@
     const nextId = new URLSearchParams(window.location.search).get('room') || '';
     if (nextId === state.roomId) return;
     window.clearInterval(state.pollTimer);
+    window.clearTimeout(state.replayTimer);
+    state.replaying = false;
     state.roomId = nextId;
     state.room = null;
+    state.roomSnapshot = '';
     state.token = readToken(nextId);
     state.error = '';
     if (nextId) {
@@ -656,6 +780,12 @@
       state.loading = false;
       renderHome();
     }
+  });
+
+  document.addEventListener('focusout', function () {
+    window.setTimeout(function () {
+      if (state.needsRender && state.room) renderRoomSafely();
+    }, 0);
   });
 
   if (state.roomId) {
