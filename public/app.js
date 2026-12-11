@@ -647,6 +647,7 @@
     const form = el('form', 'form-grid');
     const amount = moneyField(canUseAI ? 'ROUND TARGET' : 'YOUR COUNTER RATE', 'Enter a rate', 'amount');
     if (auto) amount.input.value = String(auto.target);
+    else if (state.room.practice && canUseAI) amount.input.value = '850';
     form.append(amount.wrapper);
     const submit = button(canUseAI ? 'Run AI negotiation' : 'Send counter', 'primary-button');
     submit.type = 'submit';
