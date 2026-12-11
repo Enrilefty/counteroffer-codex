@@ -1,0 +1,21 @@
+{
+  "name": "counteroffer-codex",
+  "version": "1.0.0",
+  "description": "A live auction for freelance work. A client posts a fictional job, two demo bidders submit quotes and a person can join from a phone. The client makes one counteroffer. The chosen bidder confirms the deal.",
+  "scripts": {
+    "test": "node --test",
+    "start": "node dev.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Enrilefty/counteroffer-codex.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Enrilefty/counteroffer-codex/issues"
+  },
+  "homepage": "https://github.com/Enrilefty/counteroffer-codex#readme",
+  "dependencies": {
+    "pg": "8.23.1"
+  },
+  "private": true
+}

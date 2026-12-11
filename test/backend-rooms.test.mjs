@@ -99,6 +99,8 @@ test('live seller can win and confirm, while public reads hide private amounts a
   const joined = await json(joinedResponse);
   const sellerToken = joined.token;
 
+  const anotherBudget = await json(await post(handler, { action: 'create', title: 'Budget privacy check', budget: 4800 }));
+  assert.deepEqual(anotherBudget.room.offers, created.room.offers);
   const sellerView = await json(await get(handler, id, VIEWER_A, sellerToken));
   assert.equal(sellerView.room.role, 'seller');
   assert.equal(sellerView.room.offers.find((offer) => offer.name === 'Northside Plumbing').amount, 947);
@@ -124,9 +126,9 @@ test('live seller can win and confirm, while public reads hide private amounts a
   assert.equal(sellerAcceptResponse.status, 200);
   const sellerAccepted = await json(sellerAcceptResponse);
   assert.equal(sellerAccepted.room.phase, 'accepted');
-  assert.equal(sellerAccepted.room.savings, 0);
+  assert.equal(sellerAccepted.room.savings, 147);
   const buyerAccepted = await json(await get(handler, id, VIEWER_A, buyerToken));
-  assert.equal(buyerAccepted.room.savings, 287);
+  assert.equal(buyerAccepted.room.savings, 147);
   assert.equal(JSON.stringify(buyerAccepted).includes('537'), false);
 });
 

@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { CounterofferPostgresStore } from '../../server/postgres-store.mjs';
 
 const ROOMS_TABLE = 'codex_rooms';
 const VISITORS_TABLE = 'codex_room_visitors';
@@ -106,33 +107,21 @@ function moneyText(amount) {
   return '$' + amount.toLocaleString('en-US');
 }
 
-function makeDemoSellers(budget) {
-  const firstAsk = Math.min(MAX_MONEY_DOLLARS, budget + Math.max(10, Math.ceil(budget * 0.1)));
-  const secondAsk = Math.min(MAX_MONEY_DOLLARS, budget + Math.max(20, Math.ceil(budget * 0.22)));
+function makeDemoSellers() {
   return [
-    {
-      key: 'demo-a',
-      name: 'Demo bidder A',
-      ask: firstAsk,
-      floor: Math.max(1, Math.floor(budget * 0.7)),
-      isDemo: true,
-    },
-    {
-      key: 'demo-b',
-      name: 'Demo bidder B',
-      ask: secondAsk,
-      floor: Math.max(1, Math.ceil(budget * 0.8)),
-      isDemo: true,
-    },
+    { key: 'demo-a', name: 'Demo bidder A', ask: 1250, floor: 560, isDemo: true },
+    { key: 'demo-b', name: 'Demo bidder B', ask: 1490, floor: 740, isDemo: true },
   ];
 }
 
 function visibleRoom(id, state, role, viewers) {
   const accepted = state.phase === 'accepted';
   const isBuyer = role === 'buyer';
-  const savings = accepted && !state.practice && isBuyer
-    ? Math.max(0, state.budget - state.winner.amount)
-    : 0;
+  const liveWinner = accepted && !state.winner.isDemo ? state.liveSeller : null;
+  const savings = liveWinner && !state.practice ? liveWinner.ask - state.winner.amount : 0;
+  const canAccept = state.phase === 'offered' && Boolean(state.winner) && (
+    (state.winner.isDemo && isBuyer) || (!state.winner.isDemo && role === 'seller')
+  );
 
   return {
     id,
@@ -150,6 +139,10 @@ function visibleRoom(id, state, role, viewers) {
     winner: state.winner
       ? { name: state.winner.name, amount: state.winner.amount, isDemo: state.winner.isDemo }
       : null,
+    counterAmount: state.counterAmount ?? null,
+    canAccept,
+    canJoin: role === 'spectator' && state.phase === 'open' && !state.liveSeller,
+    canCounter: isBuyer && state.phase === 'open',
     savings,
     viewers,
   };
@@ -316,6 +309,7 @@ async function readBody(request) {
 
 function storageFor({ store, env, fetchImpl }) {
   if (store) return store;
+  if (env.COUNTEROFFER_DATABASE_URL) return new CounterofferPostgresStore(env.COUNTEROFFER_DATABASE_URL);
   return makeRestStore(env, fetchImpl);
 }
 
@@ -385,7 +379,7 @@ async function handleCreate(body, store, deps) {
     counterUsed: false,
     buyerTokenHash: hashToken(buyerToken),
     liveSeller: null,
-    sellers: makeDemoSellers(budget),
+    sellers: makeDemoSellers(),
     events: [],
     winner: null,
   };
@@ -500,6 +494,7 @@ async function handleAccept(body, store, deps) {
 }
 
 export function createRoomsHandler({ store, env = process.env, fetchImpl = globalThis.fetch, idFactory = randomUUID, tokenFactory = makeToken, clock = () => new Date() } = {}) {
+  let storage;
   return async function roomsHandler(request, _context) {
     if (!(request instanceof Request)) return errorResponse(400, 'invalid_request');
     const method = request.method.toUpperCase();
@@ -507,7 +502,7 @@ export function createRoomsHandler({ store, env = process.env, fetchImpl = globa
     if (method !== 'GET' && method !== 'POST') return errorResponse(405, 'method_not_allowed');
 
     try {
-      const activeStore = storageFor({ store, env, fetchImpl });
+      const activeStore = storage ??= storageFor({ store, env, fetchImpl });
       if (method === 'GET') return await handleGet(request, activeStore, clock);
       const body = await readBody(request);
       if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.action !== 'string') {
