@@ -61,4 +61,19 @@ export class CounterofferPostgresStore {
     );
     return rows[0].active;
   }
+
+  async todaySavings() {
+    const now = Date.now();
+    if (this.savingsCache && now < this.savingsCache.expires) return this.savingsCache.amount;
+    const { rows } = await this.pool.query(
+      `select coalesce(sum((state->'liveSeller'->>'ask')::integer - (state->'winner'->>'amount')::integer), 0)::float8 as amount
+       from public.codex_rooms
+       where state->>'phase' = 'accepted'
+         and (state->>'practice')::boolean = false
+         and (state->'winner'->>'isDemo')::boolean = false
+         and (state->>'acceptedAt')::timestamptz >= date_trunc('day', now(), 'America/Los_Angeles')`,
+    );
+    this.savingsCache = { amount: rows[0].amount, expires: now + 5000 };
+    return this.savingsCache.amount;
+  }
 }

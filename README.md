@@ -16,7 +16,7 @@ A live negotiation room for freelance work. Post a job, invite one bidder from a
 - The browser renders public room state from a Netlify function and refreshes it while the room is open.
 - Supabase Postgres stores rooms and recent viewers. The hosted function uses a dedicated database role limited to this app's two tables. Buyer caps, bidder floors and role-token hashes stay server-side.
 - Bid decisions are rule-based. A versioned database write resolves concurrent changes. A demo bidder's simulated acceptance is labeled.
-- Room activity counts recent tabs. Savings are the live bidder's public ask minus the accepted counter. Links and obvious junk are blocked at submission.
+- Room activity counts recent tabs. Savings are the live bidder's public ask minus the accepted counter. The hosted deployment totals today's accepted live deals across rooms, excluding practice and demo bidders. Links and obvious junk are blocked at submission.
 
 ## Development
 

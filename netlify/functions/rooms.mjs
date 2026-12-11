@@ -354,7 +354,9 @@ async function handleGet(request, store, clock) {
   await store.removeStaleViewers(id, cutoff);
   const viewers = await store.countActiveViewers(id, cutoff);
   const token = request.headers.get('x-room-token');
-  return jsonResponse({ room: visibleRoom(id, row.state, roleForToken(row.state, token), viewers) });
+  const room = visibleRoom(id, row.state, roleForToken(row.state, token), viewers);
+  if (typeof store.todaySavings === 'function') room.todaySavings = await store.todaySavings();
+  return jsonResponse({ room });
 }
 
 async function handleCreate(body, store, deps) {

@@ -456,7 +456,8 @@
     const meta = el('div', 'room-meta');
     meta.append(el('span', 'room-meta-chip', roleLabel(room)));
     if (room.practice) meta.append(el('span', 'room-meta-chip practice', 'PRACTICE · SIMULATED TERMS'));
-    if (isNumericValue(room.viewers)) meta.append(el('span', 'room-meta-chip', 'ABOUT ' + Number(room.viewers) + ' HERE'));
+    if (isNumericValue(room.viewers)) meta.append(el('span', 'room-meta-chip', Number(room.viewers) + ' ACTIVE TABS'));
+    if (isNumericValue(room.todaySavings)) meta.append(el('span', 'room-meta-chip', fmtMoney(room.todaySavings) + ' SAVED TODAY'));
     content.append(meta);
     const live = el('div', 'room-live' + (state.error ? ' reconnecting' : ''));
     live.append(el('span', 'status-pip'), el('span', '', room.phase === 'accepted' ? 'AGREED' : (state.error ? 'RECONNECTING' : 'LIVE')));
