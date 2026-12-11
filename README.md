@@ -4,9 +4,11 @@ A live negotiation room for freelance work. Post a job, invite a bidder from a p
 
 [Open the live demo](https://counteroffer-codex.netlify.app/)
 
+[Open projector mode](https://counteroffer-codex.netlify.app/?stage=1) to watch curated sample negotiations and invite the room with an app-home QR code.
+
 ## Try it
 
-1. Open a room and copy the bidder link.
+1. Start a one-tap fictional round, or open your own room and share the bidder link or QR code.
 2. Open the link in a different browser profile or on a phone. Enter a name, a public ask, a private minimum and an optional public skill summary.
 3. Return to the buyer view, enter a round target, and run the AI negotiation. A live winner can accept from their device. You can also send a manual counter.
 4. Watch the transcript replay. Practice rooms use fictional jobs and are excluded from room savings.
