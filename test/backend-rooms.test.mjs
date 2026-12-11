@@ -154,8 +154,8 @@ test('best skill match gets a final counter using public terms and still cannot 
 
 test('stage feed serializes only curated fictional accepted demo rooms and never role secrets', async () => {
   const { handler, store } = makeTestServer();
-  const create = (title, practice) => post(handler, { action: 'create', title, budget: 1900, practice }).then(json);
-  const fixture = await create('Curated sample', true);
+  const create = (title, practice, name) => post(handler, { action: 'create', title, budget: 1900, practice, name }).then(json);
+  const fixture = await create('Curated sample for Real Participant Name', true, 'Real Participant Name');
   const privateRoom = await create('Ordinary room', false);
   const unlisted = await create('Unlisted practice', true);
   const humanPractice = await create('Invited bidder practice', true);
@@ -168,11 +168,11 @@ test('stage feed serializes only curated fictional accepted demo rooms and never
   store.rooms.get(humanPractice.room.id).state.showcase = true;
   store.showcaseRooms = async () => [...store.rooms.values()];
   const data = await json(await handler(new Request('https://counteroffer.test/.netlify/functions/rooms?showcase=1')));
-  assert.deepEqual(data.rooms.map((room) => room.id), [fixture.room.id]);
-  assert.equal(data.rooms[0].role, 'spectator');
-  assert.equal(data.rooms[0].canAccept, false);
-  assert.doesNotMatch(JSON.stringify(data), /budget|floor|TokenHash|Ordinary room|Unlisted practice|Human bidder test/);
-  assert.ok([privateRoom, unlisted].every(({ token }) => !JSON.stringify(data).includes(token)));
+  assert.deepEqual(data.rooms.map((room) => room.title), ['Curated sample for the sample buyer']);
+  assert.deepEqual(Object.keys(data.rooms[0]), ['title', 'practice', 'phase', 'offers', 'events', 'winner']);
+  assert.equal(data.rooms[0].events.at(-1).text, 'The final offer was accepted for this simulation.');
+  assert.doesNotMatch(JSON.stringify(data), /budget|floor|TokenHash|Real Participant Name|Ordinary room|Unlisted practice|Human bidder test/);
+  assert.ok([fixture, privateRoom, unlisted].every(({ room, token }) => !JSON.stringify(data).includes(token) && !JSON.stringify(data).includes(room.id)));
 });
 
 test('a room claims at most one AI round and recovers to a manual counter if the model fails', async () => {

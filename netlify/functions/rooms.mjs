@@ -165,6 +165,26 @@ function visibleRoom(id, state, role, viewers, now = new Date()) {
   };
 }
 
+function showcaseRoom(state) {
+  const buyerName = state.buyerName;
+  const identity = buyerName && buyerName.toLowerCase() !== 'buyer'
+    ? new RegExp(buyerName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi')
+    : null;
+  const redact = (text) => identity ? text.replace(identity, 'the sample buyer') : text;
+  return {
+    title: redact(state.title),
+    practice: true,
+    phase: 'accepted',
+    offers: state.sellers.map(({ name, skills, ask }) => ({ name, skills: skills || '', amount: ask, isDemo: true })),
+    events: state.events.map(({ label, text }) => ({
+      label: redact(label),
+      text: label === 'Room opened' ? 'The sample buyer opened a negotiation room.'
+        : label === 'Demo acceptance' ? 'The final offer was accepted for this simulation.' : redact(text),
+    })),
+    winner: { name: state.winner.name, amount: state.winner.amount, isDemo: true },
+  };
+}
+
 function roleForToken(state, token) {
   if (!token || !TOKEN_PATTERN.test(token)) return 'spectator';
   if (tokenMatches(token, state.buyerTokenHash)) return 'buyer';
@@ -372,11 +392,10 @@ async function handleGet(request, store, clock) {
   const url = new URL(request.url);
   if (url.searchParams.get('showcase') === '1') {
     const entries = typeof store.showcaseRooms === 'function' ? await store.showcaseRooms() : [];
-    const now = getNow(clock);
     return jsonResponse({ rooms: entries
       .filter(({ state }) => state.practice === true && state.showcase === true && state.phase === 'accepted' &&
-        state.liveSeller === null && state.winner?.isDemo === true)
-      .map(({ id, state }) => visibleRoom(id, state, 'spectator', 0, now)) });
+        state.liveSeller === null && state.winner?.isDemo === true && state.sellers.every((seller) => seller.isDemo === true))
+      .map(({ state }) => showcaseRoom(state)) });
   }
   const id = getUuid(url.searchParams.get('id'), 'id');
   const viewerId = getUuid(url.searchParams.get('viewer'), 'viewer');
