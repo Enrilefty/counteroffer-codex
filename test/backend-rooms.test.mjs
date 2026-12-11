@@ -75,6 +75,87 @@ async function json(response) {
   return response.json();
 }
 
+test('AI moves change the final rate while private limits and identities stay outside the model requests', async () => {
+  const calls = [];
+  const moves = [
+    { amount: 540, line: 'I can schedule the work this week if the scope stays focused.' },
+    {
+      demoA: { amount: 5600, line: 'Out of range.' },
+      demoB: { amount: 620, line: 'This would go below the minimum.' },
+      live: { amount: 715, line: 'Reach me at fake@example.test' },
+    },
+  ];
+  const { handler } = makeTestServer({
+    env: { OPENAI_API_KEY: 'test-model-key' },
+    fetchImpl: async (url, options) => {
+      assert.equal(url, 'https://api.openai.com/v1/responses');
+      const body = JSON.parse(options.body);
+      calls.push(body);
+      const text = JSON.stringify(moves[calls.length - 1]);
+      return Response.json({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text }] }] });
+    },
+  });
+  const created = await json(await post(handler, { action: 'create', title: 'Prep 12 plates for an event', name: 'Private buyer label', budget: 983 }));
+  const id = created.room.id;
+  const joined = await json(await post(handler, { action: 'join', id, name: 'Private seller label', floor: 613, ask: 810 }));
+  assert.equal((await post(handler, { action: 'negotiate', id, token: joined.token, amount: 800 })).status, 403);
+  assert.equal((await post(handler, { action: 'negotiate', id, token: created.token, amount: 986 })).status, 400);
+  assert.equal(calls.length, 0);
+  const result = await json(await post(handler, { action: 'negotiate', id, token: created.token, amount: 800 }));
+  assert.equal(calls.length, 2);
+  const publicInput = { job: 'Prep [number] plates for an event', target: 800, quotes: { demoA: 1250, demoB: 1490, live: 810 } };
+  assert.deepEqual(JSON.parse(calls[0].input), publicInput);
+  assert.deepEqual(JSON.parse(calls[1].input), { ...publicInput, opening: 540 });
+  assert.ok(calls.every((body) => body.store === false));
+  assert.equal(result.room.negotiationMode, 'ai');
+  assert.equal(result.room.counterAmount, 540);
+  assert.equal(result.room.winner.amount, 715);
+  assert.equal(result.room.winner.isDemo, false);
+  assert.doesNotMatch(JSON.stringify(result.room), /fake@example|\$620|\$5,600|\b983\b|\b613\b|buyerTokenHash|tokenHash/);
+  assert.equal((await post(handler, { action: 'accept', id, token: created.token })).status, 403);
+  const confirmed = await json(await post(handler, { action: 'accept', id, token: joined.token }));
+  assert.equal(confirmed.room.phase, 'accepted');
+  assert.equal(confirmed.room.savings, 95);
+});
+
+test('a room claims at most one AI round and recovers to a manual counter if the model fails', async () => {
+  let calls = 0;
+  let start;
+  const started = new Promise((resolve) => { start = resolve; });
+  let fail;
+  const model = new Promise((resolve, reject) => { fail = reject; });
+  const { handler } = makeTestServer({ negotiate: () => { calls += 1; start(); return model; } });
+  const created = await json(await post(handler, { action: 'create', title: 'Prep food', budget: 970 }));
+  const id = created.room.id;
+  const token = created.token;
+  const payload = { action: 'negotiate', id, token, amount: 700 };
+  const pending = post(handler, payload);
+  await started;
+  const view = await json(await get(handler, id, VIEWER_A, token));
+  assert.equal(view.room.negotiating, true);
+  assert.equal(view.room.canCounter, false);
+  assert.equal((await post(handler, payload)).status, 409);
+  const manual = { action: 'counter', id, token, amount: 700 };
+  assert.equal((await post(handler, manual)).status, 409);
+  fail(new Error('Synthetic provider failure'));
+  assert.deepEqual(await json(await pending), { error: 'ai_unavailable' });
+  assert.equal((await post(handler, payload)).status, 409);
+  assert.equal(calls, 1);
+  assert.equal((await post(handler, manual)).status, 200);
+});
+
+test('a site-wide quota rejection leaves the room open without calling the model', async () => {
+  const store = new MemoryStore();
+  store.claimNegotiation = async () => ({ limited: true });
+  const { handler } = makeTestServer({ store, negotiate: async () => assert.fail('Unexpected model call') });
+  const { room, token } = await json(await post(handler, { action: 'create', title: 'Design a book cover', budget: 1000 }));
+  const blocked = await post(handler, { action: 'negotiate', id: room.id, token, amount: 850 });
+  assert.equal(blocked.status, 429);
+  assert.deepEqual(await json(blocked), { error: 'ai_limit_reached' });
+  const current = await json(await get(handler, room.id, VIEWER_A, token));
+  assert.equal(current.room.canCounter, true);
+});
+
 test('live seller can win and confirm, while public reads hide private amounts and tokens', async () => {
   const { handler } = makeTestServer();
   const createdResponse = await post(handler, {

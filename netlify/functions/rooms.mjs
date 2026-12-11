@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { CounterofferPostgresStore } from '../../server/postgres-store.mjs';
+import { createNegotiator } from '../../server/negotiator.mjs';
 
 const ROOMS_TABLE = 'codex_rooms';
 const VISITORS_TABLE = 'codex_room_visitors';
@@ -8,6 +9,7 @@ const MAX_TITLE_LENGTH = 180;
 const MAX_NAME_LENGTH = 48;
 const MAX_MONEY_DOLLARS = 1_000_000;
 const VIEWER_TTL_MS = 45_000;
+const NEGOTIATION_LEASE_MS = 25_000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
 const URL_PATTERN = /(?:https?:\/\/|www\.)/i;
@@ -114,9 +116,15 @@ function makeDemoSellers() {
   ];
 }
 
-function visibleRoom(id, state, role, viewers) {
+function aiPending(state, now) {
+  return state.phase === 'open' && state.aiStartedAt && !state.aiFinished &&
+    now.getTime() < Date.parse(state.aiStartedAt) + NEGOTIATION_LEASE_MS;
+}
+
+function visibleRoom(id, state, role, viewers, now = new Date()) {
   const accepted = state.phase === 'accepted';
   const isBuyer = role === 'buyer';
+  const negotiating = Boolean(aiPending(state, now));
   const liveWinner = accepted && !state.winner.isDemo ? state.liveSeller : null;
   const savings = liveWinner && !state.practice ? liveWinner.ask - state.winner.amount : 0;
   const canAccept = state.phase === 'offered' && Boolean(state.winner) && (
@@ -141,8 +149,11 @@ function visibleRoom(id, state, role, viewers) {
       : null,
     counterAmount: state.counterAmount ?? null,
     canAccept,
-    canJoin: role === 'spectator' && state.phase === 'open' && !state.liveSeller,
-    canCounter: isBuyer && state.phase === 'open',
+    canJoin: role === 'spectator' && state.phase === 'open' && !state.liveSeller && !negotiating,
+    canCounter: isBuyer && state.phase === 'open' && !negotiating,
+    canNegotiate: isBuyer && state.phase === 'open' && !state.aiStartedAt,
+    negotiating,
+    negotiationMode: state.negotiationMode ?? null,
     savings,
     viewers,
   };
@@ -354,7 +365,7 @@ async function handleGet(request, store, clock) {
   await store.removeStaleViewers(id, cutoff);
   const viewers = await store.countActiveViewers(id, cutoff);
   const token = request.headers.get('x-room-token');
-  const room = visibleRoom(id, row.state, roleForToken(row.state, token), viewers);
+  const room = visibleRoom(id, row.state, roleForToken(row.state, token), viewers, now);
   if (typeof store.todaySavings === 'function') room.todaySavings = await store.todaySavings();
   return jsonResponse({ room });
 }
@@ -402,7 +413,9 @@ async function handleJoin(body, store, deps) {
   const row = await store.getRoom(id);
   if (!row) throw new ApiError(404, 'room_not_found');
   const state = structuredClone(row.state);
-  if (state.phase !== 'open' || state.counterUsed) throw new ApiError(409, 'room_not_open');
+  if (state.phase !== 'open' || state.counterUsed || aiPending(state, getNow(deps.clock))) {
+    throw new ApiError(409, 'room_not_open');
+  }
   if (state.liveSeller) throw new ApiError(409, 'seller_slot_taken');
 
   const sellerToken = deps.tokenFactory();
@@ -424,7 +437,9 @@ async function handleCounter(body, store, deps) {
   if (!row) throw new ApiError(404, 'room_not_found');
   if (!buyerTokenFor(row.state, token)) throw new ApiError(403, 'buyer_token_required');
   if (row.state.counterUsed) throw new ApiError(409, 'counter_already_submitted');
-  if (row.state.phase !== 'open') throw new ApiError(409, 'room_not_open');
+  if (row.state.phase !== 'open' || aiPending(row.state, getNow(deps.clock))) {
+    throw new ApiError(409, 'room_not_open');
+  }
   if (amount > row.state.budget) throw new ApiError(400, 'amount_exceeds_budget');
 
   const state = structuredClone(row.state);
@@ -455,6 +470,84 @@ async function handleCounter(body, store, deps) {
   return jsonResponse({ room: visibleRoom(updated.id, updated.state, 'buyer', viewers) });
 }
 
+function validatedLine(value, fallback) {
+  if (typeof value !== 'string' || /[\p{N}\p{Cf}$]/u.test(value)) return fallback;
+  try {
+    return getText(value, 'agent_line', 220);
+  } catch {
+    return fallback;
+  }
+}
+
+async function handleNegotiate(body, store, deps) {
+  requireExactKeys(body, ['action', 'id', 'token', 'amount']);
+  const id = getUuid(body.id, 'id');
+  const token = getToken(body.token);
+  const target = getMoney(body.amount, 'amount');
+  const row = await store.getRoom(id);
+  if (!row) throw new ApiError(404, 'room_not_found');
+  if (!buyerTokenFor(row.state, token)) throw new ApiError(403, 'buyer_token_required');
+  if (row.state.phase !== 'open' || row.state.aiStartedAt) throw new ApiError(409, 'negotiation_already_started');
+  if (target > row.state.budget) throw new ApiError(400, 'amount_exceeds_budget');
+  if (!deps.negotiate) throw new ApiError(503, 'ai_unavailable');
+
+  const state = structuredClone(row.state);
+  const now = getNow(deps.clock);
+  state.aiStartedAt = now.toISOString();
+  const claimed = store.claimNegotiation
+    ? await store.claimNegotiation(id, row.revision, state)
+    : { row: await store.compareAndSwapRoom(id, row.revision, state) };
+  if (claimed.limited) throw new ApiError(429, 'ai_limit_reached');
+  if (!claimed.row) throw new ApiError(409, 'room_changed');
+
+  const bidderSlots = { 'demo-a': 'demoA', 'demo-b': 'demoB', live: 'live' };
+  const quotes = Object.fromEntries(state.sellers.map((seller) => [bidderSlots[seller.key], seller.ask]));
+  let round;
+  try {
+    // Deliberately project the model input. Never pass a room, token, name, or private limit.
+    round = await deps.negotiate({ title: state.title.replace(/\p{N}+/gu, '[number]'), target, quotes });
+    if (!Number.isSafeInteger(round?.buyer?.amount) || round.buyer.amount < 1 || round.buyer.amount > target || !round.sellers) {
+      throw new Error('invalid_round');
+    }
+  } catch {
+    state.aiFinished = true;
+    await updateState(store, claimed.row, state);
+    throw new ApiError(503, 'ai_unavailable');
+  }
+
+  const opening = round.buyer.amount;
+  state.aiFinished = true;
+  state.negotiationMode = 'ai';
+  state.counterUsed = true;
+  state.counterAmount = opening;
+  state.phase = 'offered';
+  const finishedAt = getNow(deps.clock);
+  appendEvent(state, 'Buyer AI', moneyText(opening) + ' opening offer. ' +
+    validatedLine(round.buyer.line, 'I’m opening the bidding for this scope.'), finishedAt);
+
+  // Publish only prices that meet the authorized bounds. Do not clamp to a hidden limit.
+  const ranked = state.sellers.flatMap((seller) => {
+    const reply = round.sellers[bidderSlots[seller.key]];
+    const amount = reply?.amount;
+    if (!Number.isSafeInteger(amount) || amount < opening || amount < seller.floor || amount > seller.ask ||
+        amount > target || amount > state.budget) {
+      appendEvent(state, seller.name + ' AI', 'Did not put forward an eligible offer.', finishedAt);
+      return [];
+    }
+    appendEvent(state, seller.name + ' AI', moneyText(amount) + ' final offer. ' +
+      validatedLine(reply.line, 'I can offer this rate for the stated scope.'), finishedAt);
+    return [{ key: seller.key, name: seller.name, amount, isDemo: seller.isDemo }];
+  }).sort((a, b) => a.amount - b.amount || Number(a.isDemo) - Number(b.isDemo) || a.key.localeCompare(b.key));
+
+  state.winner = ranked[0] ?? null;
+  appendEvent(state, 'Round result', state.winner
+    ? state.winner.name + ' led with ' + moneyText(state.winner.amount) + '. Confirmation is required.'
+    : 'No final offer qualified for this round.', finishedAt);
+  const updated = await updateState(store, claimed.row, state);
+  const viewers = await store.countActiveViewers(id, cutoffAt(finishedAt));
+  return jsonResponse({ room: visibleRoom(id, updated.state, 'buyer', viewers, finishedAt) });
+}
+
 async function handleAccept(body, store, deps) {
   requireExactKeys(body, ['action', 'id', 'token']);
   if (body.action !== 'accept') throw new ApiError(400, 'invalid_action');
@@ -464,6 +557,10 @@ async function handleAccept(body, store, deps) {
   if (!row) throw new ApiError(404, 'room_not_found');
   const current = row.state;
   if (current.phase !== 'offered' || !current.winner) throw new ApiError(409, 'no_winner');
+  const bidder = current.sellers.find((seller) => seller.key === current.winner.key);
+  if (!bidder || current.winner.amount < bidder.floor || current.winner.amount > bidder.ask || current.winner.amount > current.budget) {
+    throw new ApiError(409, 'no_winner');
+  }
 
   const authorized = current.winner.isDemo
     ? buyerTokenFor(current, token)
@@ -495,7 +592,7 @@ async function handleAccept(body, store, deps) {
   return jsonResponse({ room: visibleRoom(updated.id, updated.state, role, viewers) });
 }
 
-export function createRoomsHandler({ store, env = process.env, fetchImpl = globalThis.fetch, idFactory = randomUUID, tokenFactory = makeToken, clock = () => new Date() } = {}) {
+export function createRoomsHandler({ store, env = process.env, fetchImpl = globalThis.fetch, negotiate = createNegotiator(env.OPENAI_API_KEY, fetchImpl), idFactory = randomUUID, tokenFactory = makeToken, clock = () => new Date() } = {}) {
   let storage;
   return async function roomsHandler(request, _context) {
     if (!(request instanceof Request)) return errorResponse(400, 'invalid_request');
@@ -510,10 +607,11 @@ export function createRoomsHandler({ store, env = process.env, fetchImpl = globa
       if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.action !== 'string') {
         throw new ApiError(400, 'invalid_body');
       }
-      const deps = { idFactory, tokenFactory, clock };
+      const deps = { idFactory, tokenFactory, clock, negotiate };
       if (body.action === 'create') return await handleCreate(body, activeStore, deps);
       if (body.action === 'join') return await handleJoin(body, activeStore, deps);
       if (body.action === 'counter') return await handleCounter(body, activeStore, deps);
+      if (body.action === 'negotiate') return await handleNegotiate(body, activeStore, deps);
       if (body.action === 'accept') return await handleAccept(body, activeStore, deps);
       throw new ApiError(400, 'invalid_action');
     } catch (error) {

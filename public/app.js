@@ -136,7 +136,7 @@
     }
     let response;
     const controller = new AbortController();
-    const requestTimeout = window.setTimeout(function () { controller.abort(); }, 9000);
+    const requestTimeout = window.setTimeout(function () { controller.abort(); }, params.action === 'negotiate' ? 26000 : 9000);
     options.signal = controller.signal;
     try {
       response = await fetch(url, options);
@@ -149,7 +149,13 @@
     let payload;
     try { payload = await response.json(); } catch (_) { payload = {}; }
     if (!response.ok || (payload && payload.error)) {
-      const message = payload && typeof payload.error === 'string' ? payload.error : 'Room service returned ' + response.status + '.';
+      const errors = {
+        ai_unavailable: 'The AI round could not finish. You can send a manual counter.',
+        ai_limit_reached: 'The AI demo has reached its usage limit. You can send a manual counter.',
+        amount_exceeds_budget: 'Enter a rate within your private budget.',
+      };
+      const code = payload && typeof payload.error === 'string' ? payload.error : '';
+      const message = (Object.hasOwn(errors, code) && errors[code]) || code || 'Room service returned ' + response.status + '.';
       throw new Error(message);
     }
     return payload || {};
@@ -238,7 +244,7 @@
     intro.append(el('p', 'eyebrow', 'A SMALL ROOM FOR BETTER DEALS'));
     const heading = el('h1');
     heading.append(document.createTextNode('The first number is '), el('em', '', 'just a start.'), document.createTextNode(''));
-    intro.append(heading, el('p', 'home-lede', 'Set your terms, invite bidders, and find the rate that works for both sides. Keep the whole conversation in one private room.'));
+    intro.append(heading, el('p', 'home-lede', 'Set your terms, invite bidders, and watch AI agents negotiate. Review the final offer before you confirm.'));
     const steps = el('ol', 'process-list');
     [['01', 'Set your terms'], ['02', 'Share the room'], ['03', 'Agree together']].forEach(function (item) {
       const li = el('li');
@@ -346,11 +352,13 @@
 
       // The practice offer is capped at $850 and uses only the bidder's public ask.
       try {
-        const counter = await request('POST', { action: 'counter', id: roomId, token: buyerToken, amount: Math.min(850, profile.ask) });
+        const counter = await request('POST', { action: 'negotiate', id: roomId, token: buyerToken, amount: Math.min(850, profile.ask) });
         if (counter.room && counter.room.winner && !counter.room.winner.isDemo) {
-          practiceMessage = 'Your bidder has a sample offer to review.';
+          practiceMessage = 'Your AI bidder has a sample offer to review.';
+        } else if (counter.room && counter.room.winner) {
+          practiceMessage = 'Another bidder led this practice round. Check the ledger for the offers.';
         } else if (counter.room && counter.room.phase === 'offered') {
-          practiceMessage = 'The sample counter did not match your bidder. Check the ledger for the result.';
+          practiceMessage = 'No offer qualified in this practice round.';
         }
       } catch (_) {
         practiceMessage = 'Your profile was added. The sample counter could not be staged.';
@@ -437,6 +445,10 @@
       else sideCol.append(renderRoleNote());
       if (state.room.phase === 'offered' && role !== 'spectator' && state.room.canAccept === true) sideCol.append(renderAcceptBox());
       sideCol.append(renderActivity());
+      if (state.practiceProfileRoomId === state.roomId && state.practiceProfile && !state.room.negotiating) {
+        const again = button('Run bidder practice again →', 'practice-after', function () { createPracticeWithBidder(state.practiceProfile, again); });
+        sideCol.append(again);
+      }
       const stageSize = Array.isArray(state.room.offers) ? state.room.offers.length : 0;
       if (role !== 'buyer' && stageSize < 2) sideCol.append(renderPracticeNote());
     }
@@ -545,28 +557,43 @@
 
   function renderCounterBox() {
     const box = el('section', 'counter-box panel');
-    box.append(el('p', 'panel-kicker', 'YOUR MOVE AS BUYER'), el('h2', 'panel-title', 'Ask for a counter'));
-    const copy = state.room.offers && state.room.offers.length ? 'Enter the rate you would meet. Bidders can decide whether it works.' : 'A bidder needs to post an opening ask before you can make a counter.';
+    const canUseAI = state.room.canNegotiate === true;
+    box.append(el('p', 'panel-kicker', 'YOUR MOVE AS BUYER'), el('h2', 'panel-title', canUseAI ? 'Let the agents negotiate' : 'Send a manual counter'));
+    const copy = canUseAI ? 'Set the most you’d authorize for this round. Agents use that figure and public asks. Your private budget and bidder minimums stay with the server.' : 'Enter the rate you would meet. Bidders can decide whether it works.';
     box.append(el('p', 'microcopy', copy));
     const form = el('form', 'form-grid');
-    const amount = moneyField('YOUR COUNTER RATE', 'Enter a rate', 'amount');
+    const amount = moneyField(canUseAI ? 'ROUND TARGET' : 'YOUR COUNTER RATE', 'Enter a rate', 'amount');
+    if (state.room.practice && canUseAI) amount.input.value = '850';
     form.append(amount.wrapper);
-    const submit = button('Send counter', 'primary-button', null, !(state.room.offers && state.room.offers.length));
+    const submit = button(canUseAI ? 'Run AI negotiation' : 'Send counter', 'primary-button');
     submit.type = 'submit';
     submit.append(el('span', 'button-arrow', '↗'));
     form.append(submit);
+    const run = function (action, trigger) {
+      if (state.busy || !form.reportValidity()) return;
+      const isAI = action === 'negotiate';
+      submitAction({ action, id: state.roomId, token: state.token || readToken(state.roomId), amount: positiveInteger(amount.input.value) },
+        trigger, isAI ? 'Agents negotiating…' : 'Sending counter…', isAI ? 'AI round complete. See the ledger.' : 'Counter sent to the room.');
+    };
     form.addEventListener('submit', async function (event) {
       event.preventDefault();
-      if (state.busy || !positiveInteger(amount.input.value)) return;
-      await submitAction({ action: 'counter', id: state.roomId, token: state.token || readToken(state.roomId), amount: positiveInteger(amount.input.value) }, submit, 'Sending counter…', 'Counter sent to the room.');
+      run(canUseAI ? 'negotiate' : 'counter', submit);
     });
+    if (canUseAI) {
+      const manual = button('Send this rate manually', 'outline-button', function () { run('counter', manual); });
+      form.append(manual);
+    }
     box.append(form);
     return box;
   }
 
   function renderRoleNote() {
     const note = el('section', 'role-note panel');
-    if (roleOf(state.room) === 'seller') {
+    if (state.room.negotiating) {
+      note.append(el('h2', 'note-title', 'Agents are negotiating.'), el('p', '', 'Their opening offer and final quotes will appear in the ledger.'));
+    } else if (state.room.phase === 'offered' && !state.room.winner) {
+      note.append(el('h2', 'note-title', 'No agreement this round.'), el('p', '', 'Open a new room to try different terms.'));
+    } else if (roleOf(state.room) === 'seller') {
       note.append(el('h2', 'note-title', 'You are in the room.'), el('p', '', 'Your rate is visible to the buyer. Watch for a counter, then confirm the agreement if it works for you.'), el('span', 'note-tag', 'BIDDER VIEW'));
     } else if (roleOf(state.room) === 'buyer') {
       note.append(el('h2', 'note-title', 'Waiting for an opening rate.'), el('p', '', 'A bidder needs to post a rate before you can send a counter.'), el('span', 'note-tag', 'BUYER VIEW'));
@@ -579,9 +606,9 @@
   function renderAcceptBox() {
     const box = el('section', 'accept-panel panel');
     box.append(el('p', 'panel-kicker', 'AGREEMENT READY'), el('h2', 'panel-title', 'Confirm the current rate'));
-    if (isNumericValue(state.room.counterAmount)) {
+    if (state.room.winner && isNumericValue(state.room.winner.amount)) {
       const counter = el('div', 'counter-current');
-      counter.append(el('span', 'tiny-label', 'BUYER COUNTER'), el('strong', '', fmtMoney(state.room.counterAmount)));
+      counter.append(el('span', 'tiny-label', 'FINAL OFFER'), el('strong', '', fmtMoney(state.room.winner.amount)));
       box.append(counter);
     }
     box.append(el('p', '', 'If this is the number you both want, confirm it to close the room.'));
@@ -629,8 +656,13 @@
     const head = el('div', 'section-head');
     const group = el('div');
     group.append(el('p', 'section-label', 'ROOM NOTES'), el('h2', '', 'Conversation ledger'));
-    head.append(group, el('span', 'offer-count', state.replaying ? 'REPLAYING' : 'LIVE'));
+    head.append(group, el('span', 'offer-count', state.replaying ? 'REPLAYING' : (state.room.negotiationMode === 'ai' ? 'AI ROUND' : 'LIVE')));
     panel.append(head);
+    if (state.room.phase === 'offered' && state.room.negotiationMode === 'ai') {
+      panel.append(state.replaying
+        ? button('Skip replay', 'outline-button', function () { finishReplay(); renderRoom(); })
+        : button('Replay negotiation', 'outline-button', startReplay));
+    }
     const events = Array.isArray(state.room.events) ? state.room.events : [];
     if (!events.length) {
       panel.append(el('div', 'activity-empty', 'The ledger will show each room move as it happens.'));
@@ -638,6 +670,7 @@
     }
     const list = el('ol', 'activity-list');
     events.forEach(function (event, index) {
+      if (state.replaying && index > state.replayIndex) return;
       const item = el('li', 'activity-item' + (state.replaying && index === state.replayIndex ? ' active' : ''));
       const label = event.label || 'ROOM UPDATE';
       item.append(el('span', 'activity-time', label), el('p', 'activity-text', event.text || 'An update was recorded.'));
@@ -680,10 +713,13 @@
     toggleButton(submit, true, busyLabel);
     try {
       const result = await request('POST', payload);
+      if (state.roomId !== payload.id) return;
       useActionResult(result);
       showToast(successMessage);
     } catch (error) {
+      if (state.roomId !== payload.id) return;
       state.error = error.message || 'That room move did not go through.';
+      showToast(state.error);
       renderRoom();
     } finally { state.busy = false; }
   }

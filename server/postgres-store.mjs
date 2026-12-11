@@ -40,6 +40,36 @@ export class CounterofferPostgresStore {
     return rows[0] ?? null;
   }
 
+  async claimNegotiation(id, expectedRevision, state) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      await client.query('select pg_advisory_xact_lock(1490589027, 721)');
+      const { rows: [usage] } = await client.query(
+        `select count(*)::integer as daily,
+          count(*) filter (where state->>'aiStartedAt' >= $1)::integer as recent
+         from public.codex_rooms where state->>'aiStartedAt' >= $2`,
+        [new Date(Date.parse(state.aiStartedAt) - 600_000).toISOString(),
+          new Date(Date.parse(state.aiStartedAt) - 86_400_000).toISOString()],
+      );
+      if (usage.recent >= 20 || usage.daily >= 120) {
+        await client.query('commit');
+        return { limited: true };
+      }
+      const { rows } = await client.query(
+        'update public.codex_rooms set state = $3, revision = revision + 1 where id = $1 and revision = $2 returning id, state, revision',
+        [id, expectedRevision, state],
+      );
+      await client.query('commit');
+      return { row: rows[0] ?? null };
+    } catch (error) {
+      await client.query('rollback').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async touchViewer(roomId, viewerId, lastSeen) {
     await this.pool.query(
       'insert into public.codex_room_visitors (room_id, viewer_id, last_seen) values ($1, $2, $3) on conflict (room_id, viewer_id) do update set last_seen = excluded.last_seen',
