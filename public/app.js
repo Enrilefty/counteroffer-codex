@@ -333,8 +333,7 @@
     let roomId = '';
     let buyerToken = '';
     let sellerToken = '';
-    let counterPlaced = false;
-    let counterSkipped = false;
+    let practiceMessage = 'Practice room is open with your bidder profile.';
     try {
       const created = await request('POST', { action: 'create', title: 'Weekend catering pop-up', name: 'Sample buyer', budget: 1000, practice: true });
       if (!created.room || !created.room.id || !created.token) throw new Error('Practice room did not return its buyer key.');
@@ -345,23 +344,23 @@
       if (!joined.room || !joined.token) throw new Error('Practice room opened, but the bidder profile could not be posted.');
       sellerToken = joined.token;
 
-      // The fictional buyer has a fixed $1,000 target and fixed $850 counter; neither depends on the private floor.
-      if (profile.ask > 850) {
-        try {
-          const counter = await request('POST', { action: 'counter', id: roomId, token: buyerToken, amount: 850 });
-          counterPlaced = Boolean(counter.room);
-        } catch (_) {
-          counterSkipped = true;
+      // The practice offer is capped at $850 and uses only the bidder's public ask.
+      try {
+        const counter = await request('POST', { action: 'counter', id: roomId, token: buyerToken, amount: Math.min(850, profile.ask) });
+        if (counter.room && counter.room.winner && !counter.room.winner.isDemo) {
+          practiceMessage = 'Your bidder has a sample offer to review.';
+        } else if (counter.room && counter.room.phase === 'offered') {
+          practiceMessage = 'The sample counter did not match your bidder. Check the ledger for the result.';
         }
-      } else {
-        counterSkipped = true;
+      } catch (_) {
+        practiceMessage = 'Your profile was added. The sample counter could not be staged.';
       }
 
       state.practiceProfile = { name: profile.name, floor: profile.floor, ask: profile.ask };
       state.practiceProfileRoomId = roomId;
       storeAuth(roomId, sellerToken, joined.room.role || 'seller');
       startRoom(roomId);
-      showToast(counterPlaced ? 'Your profile is in. A sample buyer counter is waiting.' : (counterSkipped ? 'Practice room is open with your bidder profile.' : 'Practice room is open.'));
+      showToast(practiceMessage);
     } catch (error) {
       if (roomId && buyerToken) {
         storeAuth(roomId, sellerToken || buyerToken, sellerToken ? 'seller' : 'buyer');
@@ -601,7 +600,7 @@
     const panel = el('section', 'accepted-panel panel');
     panel.append(el('p', 'panel-kicker', 'AGREEMENT CONFIRMED'), el('h2', '', 'That’s a deal.'), el('div', 'accepted-rate', fmtMoney(winner.amount)));
     panel.append(el('div', 'accepted-name', winner.name ? 'WITH ' + winner.name.toUpperCase() : 'THE RATE IS LOCKED IN'));
-    if (isNumericValue(room.savings)) panel.append(el('div', 'saving-chip', fmtMoney(room.savings) + (room.practice ? ' SIMULATED SAVING' : ' SAVINGS VS OPENING ASK')));
+    if (!room.practice && isNumericValue(room.savings)) panel.append(el('div', 'saving-chip', fmtMoney(room.savings) + ' SAVINGS VS OPENING ASK'));
     const controls = el('div', 'replay-controls');
     if (state.replaying) {
       controls.append(button('Skip replay', 'outline-button', function () { finishReplay(); renderRoom(); }));
