@@ -7,6 +7,7 @@ const files = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/app.css', ['app.css', 'text/css; charset=utf-8']],
+  ['/vendor/qrcode-generator.js', ['vendor/qrcode-generator.js', 'text/javascript; charset=utf-8']],
   ['/og.png', ['og.png', 'image/png']],
   ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
 ]);

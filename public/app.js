@@ -785,7 +785,7 @@
     const qr = qrcode(0, 'M');
     qr.addData(link, 'Byte');
     qr.make();
-    const svg = qr.createSvgTag({ cellSize: 5, margin: 4, scalable: true, alt: 'QR code for a Counteroffer room link' });
+    const svg = qr.createSvgTag({ cellSize: 5, scalable: true, alt: 'QR code for a Counteroffer room link' });
     return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
   }
 
