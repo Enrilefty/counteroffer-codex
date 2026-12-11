@@ -9,7 +9,7 @@ const MAX_TITLE_LENGTH = 180;
 const MAX_NAME_LENGTH = 48;
 const MAX_MONEY_DOLLARS = 1_000_000;
 const VIEWER_TTL_MS = 45_000;
-const NEGOTIATION_LEASE_MS = 25_000;
+const NEGOTIATION_LEASE_MS = 35_000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
 const URL_PATTERN = /(?:https?:\/\/|www\.)/i;
@@ -111,8 +111,9 @@ function moneyText(amount) {
 
 function makeDemoSellers() {
   return [
-    { key: 'demo-a', name: 'Demo bidder A', ask: 1250, floor: 560, isDemo: true },
-    { key: 'demo-b', name: 'Demo bidder B', ask: 1490, floor: 740, isDemo: true },
+    { key: 'demo-a', name: 'Marigold Studio', skills: 'Brand design, menus, packaging and landing pages', ask: 1250, floor: 560, isDemo: true },
+    { key: 'demo-b', name: 'Stackline', skills: 'Web development, Supabase, integrations and automation', ask: 1490, floor: 740, isDemo: true },
+    { key: 'demo-c', name: 'Cutroom', skills: 'Video editing, product demos, subtitles and motion graphics', ask: 1650, floor: 740, isDemo: true },
   ];
 }
 
@@ -130,6 +131,7 @@ function visibleRoom(id, state, role, viewers, now = new Date()) {
   const canAccept = state.phase === 'offered' && Boolean(state.winner) && (
     (state.winner.isDemo && isBuyer) || (!state.winner.isDemo && role === 'seller')
   );
+  const bidderLost = role === 'seller' && (state.phase === 'offered' || accepted) && state.winner?.key !== state.liveSeller?.key;
 
   return {
     id,
@@ -142,6 +144,7 @@ function visibleRoom(id, state, role, viewers, now = new Date()) {
       name: seller.name,
       amount: seller.ask,
       isDemo: seller.isDemo,
+      skills: seller.skills || '',
     })),
     events: state.events.map(({ label, text }) => ({ label, text })),
     winner: state.winner
@@ -154,6 +157,9 @@ function visibleRoom(id, state, role, viewers, now = new Date()) {
     canNegotiate: isBuyer && state.phase === 'open' && !state.aiStartedAt,
     negotiating,
     negotiationMode: state.negotiationMode ?? null,
+    bidderResult: bidderLost ? (state.winner
+      ? `${state.winner.name} led this round at ${moneyText(state.winner.amount)}. The ledger shows the competing quotes.`
+      : 'No final offer qualified in this round. The ledger shows how it ended.') : '',
     savings,
     viewers,
   };
@@ -246,6 +252,16 @@ export class SupabaseRestStore {
       select: 'id,state,revision',
     });
     return rows[0] ?? null;
+  }
+
+  async showcaseRooms() {
+    const { rows } = await this.request(ROOMS_TABLE, {
+      state: 'cs.{"practice":true,"showcase":true,"phase":"accepted","winner":{"isDemo":true}}',
+      order: 'created_at.desc',
+      limit: '8',
+      select: 'id,state',
+    });
+    return rows;
   }
 
   async createRoom(id, state) {
@@ -354,6 +370,13 @@ function selectWinner(state, amount) {
 
 async function handleGet(request, store, clock) {
   const url = new URL(request.url);
+  if (url.searchParams.get('showcase') === '1') {
+    const entries = typeof store.showcaseRooms === 'function' ? await store.showcaseRooms() : [];
+    const now = getNow(clock);
+    return jsonResponse({ rooms: entries
+      .filter(({ state }) => state.practice === true && state.showcase === true && state.phase === 'accepted' && state.winner?.isDemo === true)
+      .map(({ id, state }) => visibleRoom(id, state, 'spectator', 0, now)) });
+  }
   const id = getUuid(url.searchParams.get('id'), 'id');
   const viewerId = getUuid(url.searchParams.get('viewer'), 'viewer');
   const row = await store.getRoom(id);
@@ -396,18 +419,19 @@ async function handleCreate(body, store, deps) {
     events: [],
     winner: null,
   };
-  appendEvent(state, 'Room opened', buyerName + ' opened a negotiation room. Two demo bidders are ready.', now);
+  appendEvent(state, 'Room opened', buyerName + ' opened a negotiation room. The demo bidders are ready.', now);
   const row = await store.createRoom(id, state);
   return jsonResponse({ room: visibleRoom(row.id, row.state, 'buyer', 0), token: buyerToken }, 201);
 }
 
 async function handleJoin(body, store, deps) {
-  requireExactKeys(body, ['action', 'id', 'name', 'floor', 'ask']);
+  requireExactKeys(body, ['action', 'id', 'name', 'floor', 'ask', 'skills']);
   if (body.action !== 'join') throw new ApiError(400, 'invalid_action');
   const id = getUuid(body.id, 'id');
   const name = getText(body.name, 'name', MAX_NAME_LENGTH, { optional: true, fallback: 'Seller' });
   const floor = getMoney(body.floor, 'floor');
   const ask = getMoney(body.ask, 'ask');
+  const skills = getText(body.skills, 'skills', 160, { optional: true });
   if (floor > ask) throw new ApiError(400, 'floor_above_ask');
 
   const row = await store.getRoom(id);
@@ -420,7 +444,7 @@ async function handleJoin(body, store, deps) {
 
   const sellerToken = deps.tokenFactory();
   state.liveSeller = { key: 'live', name, ask, floor, tokenHash: hashToken(sellerToken) };
-  state.sellers.push({ key: 'live', name, ask, floor, isDemo: false });
+  state.sellers.push({ key: 'live', name, ask, floor, skills, isDemo: false });
   appendEvent(state, 'Seller joined', name + ' joined with a private minimum and a public ask.', getNow(deps.clock));
   const updated = await updateState(store, row, state);
   const viewers = await store.countActiveViewers(updated.id, cutoffAt(getNow(deps.clock)));
@@ -479,6 +503,17 @@ function validatedLine(value, fallback) {
   }
 }
 
+function modelText(value) {
+  return value.replace(/\p{N}+/gu, '[number]');
+}
+
+function eligibleAmount(amount, seller, opening, target, budget) {
+  return Number.isSafeInteger(amount) && amount >= opening && amount >= seller.floor && amount <= seller.ask &&
+    amount <= target && amount <= budget;
+}
+
+const priceOrder = (a, b) => a.amount - b.amount || b.fit - a.fit || Number(a.isDemo) - Number(b.isDemo) || a.key.localeCompare(b.key);
+
 async function handleNegotiate(body, store, deps) {
   requireExactKeys(body, ['action', 'id', 'token', 'amount']);
   const id = getUuid(body.id, 'id');
@@ -500,12 +535,13 @@ async function handleNegotiate(body, store, deps) {
   if (claimed.limited) throw new ApiError(429, 'ai_limit_reached');
   if (!claimed.row) throw new ApiError(409, 'room_changed');
 
-  const bidderSlots = { 'demo-a': 'demoA', 'demo-b': 'demoB', live: 'live' };
+  const bidderSlots = { 'demo-a': 'demoA', 'demo-b': 'demoB', 'demo-c': 'demoC', live: 'live' };
   const quotes = Object.fromEntries(state.sellers.map((seller) => [bidderSlots[seller.key], seller.ask]));
+  const profiles = Object.fromEntries(state.sellers.map((seller) => [bidderSlots[seller.key], modelText(seller.skills || '')]));
   let round;
   try {
-    // Deliberately project the model input. Never pass a room, token, name, or private limit.
-    round = await deps.negotiate({ title: state.title.replace(/\p{N}+/gu, '[number]'), target, quotes });
+    // Project public negotiation terms explicitly, excluding names and private limits.
+    round = await deps.negotiate({ title: modelText(state.title), target, quotes, profiles });
     if (!Number.isSafeInteger(round?.buyer?.amount) || round.buyer.amount < 1 || round.buyer.amount > target || !round.sellers) {
       throw new Error('invalid_round');
     }
@@ -521,25 +557,54 @@ async function handleNegotiate(body, store, deps) {
   state.counterUsed = true;
   state.counterAmount = opening;
   state.phase = 'offered';
-  const finishedAt = getNow(deps.clock);
+  const roundAt = getNow(deps.clock);
   appendEvent(state, 'Buyer AI', moneyText(opening) + ' opening offer. ' +
-    validatedLine(round.buyer.line, 'I’m opening the bidding for this scope.'), finishedAt);
+    validatedLine(round.buyer.line, 'I’m opening the bidding for this scope.'), roundAt);
 
-  // Publish only prices that meet the authorized bounds. Do not clamp to a hidden limit.
-  const ranked = state.sellers.flatMap((seller) => {
+  const candidates = state.sellers.map((seller) => {
     const reply = round.sellers[bidderSlots[seller.key]];
+    const fit = seller.skills && [1, 2, 3].includes(reply?.fit) ? reply.fit : 0;
+    return { seller, reply, fit };
+  });
+  const byFit = (a, b) => b.fit - a.fit || Number(a.seller.isDemo) - Number(b.seller.isDemo) || a.seller.ask - b.seller.ask;
+  const live = candidates.find(({ seller }) => !seller.isDemo);
+  const demoSpots = live ? 2 : 3;
+  const shortlist = candidates.filter(({ seller }) => seller.isDemo).sort(byFit).slice(0, demoSpots);
+  if (live) shortlist.push(live);
+  shortlist.sort(byFit);
+  const bestFit = shortlist[0];
+  if (bestFit?.fit >= 2) {
+    appendEvent(state, 'Skill match', bestFit.seller.name + ' was the lead skill match for this job.', roundAt);
+  }
+  const ranked = shortlist.flatMap(({ seller, reply, fit }) => {
     const amount = reply?.amount;
-    if (!Number.isSafeInteger(amount) || amount < opening || amount < seller.floor || amount > seller.ask ||
-        amount > target || amount > state.budget) {
-      appendEvent(state, seller.name + ' AI', 'Did not put forward an eligible offer.', finishedAt);
+    if (!eligibleAmount(amount, seller, opening, target, state.budget)) {
+      appendEvent(state, seller.name + ' AI', 'Did not put forward an eligible offer.', roundAt);
       return [];
     }
     appendEvent(state, seller.name + ' AI', moneyText(amount) + ' final offer. ' +
-      validatedLine(reply.line, 'I can offer this rate for the stated scope.'), finishedAt);
-    return [{ key: seller.key, name: seller.name, amount, isDemo: seller.isDemo }];
-  }).sort((a, b) => a.amount - b.amount || Number(a.isDemo) - Number(b.isDemo) || a.key.localeCompare(b.key));
+      validatedLine(reply.line, 'I can offer this rate for the stated scope.'), roundAt);
+    return [{ key: seller.key, name: seller.name, amount, isDemo: seller.isDemo, fit }];
+  }).sort(priceOrder);
+
+  const leader = ranked[0];
+  if (leader && bestFit.fit >= 2 && bestFit.fit > leader.fit && typeof round.lastChance === 'function') {
+    const seller = bestFit.seller;
+    appendEvent(state, 'Last look', `${seller.name} gets one chance to match the leading offer of ${moneyText(leader.amount)}.`, roundAt);
+    const reply = await round.lastChance({ job: modelText(state.title), skills: modelText(seller.skills),
+      opening, competingOffer: leader.amount, publicAsk: seller.ask }).catch(() => null);
+    const amount = reply?.amount;
+    if (eligibleAmount(amount, seller, opening, leader.amount, state.budget)) {
+      ranked.unshift({ key: seller.key, name: seller.name, amount, isDemo: seller.isDemo, fit: bestFit.fit });
+      appendEvent(state, seller.name + ' AI', moneyText(amount) + ' revised offer. ' +
+        validatedLine(reply.line, 'I can revise the quote for the stated scope.'), getNow(deps.clock));
+    } else {
+      appendEvent(state, 'Last look result', 'The leading offer stayed on the table.', getNow(deps.clock));
+    }
+  }
 
   state.winner = ranked[0] ?? null;
+  const finishedAt = getNow(deps.clock);
   appendEvent(state, 'Round result', state.winner
     ? state.winner.name + ' led with ' + moneyText(state.winner.amount) + '. Confirmation is required.'
     : 'No final offer qualified for this round.', finishedAt);

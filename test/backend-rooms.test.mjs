@@ -103,9 +103,14 @@ test('AI moves change the final rate while private limits and identities stay ou
   assert.equal(calls.length, 0);
   const result = await json(await post(handler, { action: 'negotiate', id, token: created.token, amount: 800 }));
   assert.equal(calls.length, 2);
-  const publicInput = { job: 'Prep [number] plates for an event', target: 800, quotes: { demoA: 1250, demoB: 1490, live: 810 } };
+  const publicInput = { job: 'Prep [number] plates for an event', target: 800, quotes: { demoA: 1250, demoB: 1490, demoC: 1650, live: 810 } };
   assert.deepEqual(JSON.parse(calls[0].input), publicInput);
-  assert.deepEqual(JSON.parse(calls[1].input), { ...publicInput, opening: 540 });
+  assert.deepEqual(JSON.parse(calls[1].input), { ...publicInput, opening: 540, profiles: {
+    demoA: 'Brand design, menus, packaging and landing pages',
+    demoB: 'Web development, Supabase, integrations and automation',
+    demoC: 'Video editing, product demos, subtitles and motion graphics',
+    live: '',
+  } });
   assert.ok(calls.every((body) => body.store === false));
   assert.equal(result.room.negotiationMode, 'ai');
   assert.equal(result.room.counterAmount, 540);
@@ -116,6 +121,53 @@ test('AI moves change the final rate while private limits and identities stay ou
   const confirmed = await json(await post(handler, { action: 'accept', id, token: joined.token }));
   assert.equal(confirmed.room.phase, 'accepted');
   assert.equal(confirmed.room.savings, 95);
+});
+
+test('best skill match gets a final counter using public terms and still cannot undercut its private floor', async () => {
+  for (const floor of [677, 721]) {
+    let shortlistTerms;
+    let lastLookTerms;
+    const { handler } = makeTestServer({ negotiate: async (terms) => {
+      shortlistTerms = terms;
+      return {
+        buyer: { amount: 620, line: 'Could we trim the scope?' },
+        sellers: { demoA: { amount: 700, fit: 1 }, demoB: { amount: 850, fit: 1 }, demoC: { amount: 830, fit: 2 }, live: { amount: 790, fit: 3 } },
+        lastChance: async (terms) => { lastLookTerms = terms; return { amount: 700, line: 'I can meet that for the agreed scope.' }; },
+      };
+    } });
+    const { room, token } = await json(await post(handler, { action: 'create', title: 'Add captions to a product walkthrough', budget: 1267 }));
+    const seller = await json(await post(handler, { action: 'join', id: room.id, name: 'Clip studio', skills: 'Subtitles and product video', ask: 900, floor }));
+    const result = await json(await post(handler, { action: 'negotiate', id: room.id, token, amount: 850 }));
+    // The live bidder has a seat and the two highest-fit demos get the other spots.
+    assert.equal(shortlistTerms.profiles.live, 'Subtitles and product video');
+    assert.deepEqual(lastLookTerms, { job: 'Add captions to a product walkthrough', skills: 'Subtitles and product video', opening: 620, competingOffer: 700, publicAsk: 900 });
+    assert.equal(result.room.winner.amount, 700);
+    assert.equal(result.room.winner.isDemo, floor > 700);
+    assert.ok(result.room.events.some((item) => item.label === 'Last look'));
+    assert.doesNotMatch(JSON.stringify(result.room), /\b677\b|\b721\b|\b1267\b|"floor"|"budget"/);
+    const { room: sellerRoom } = await json(await get(handler, room.id, VIEWER_A, seller.token));
+    assert.equal(Boolean(sellerRoom.bidderResult), floor > 700);
+    const { room: spectator } = await json(await get(handler, room.id, VIEWER_B));
+    assert.equal(spectator.bidderResult, '');
+  }
+});
+
+test('stage feed serializes only curated fictional accepted demo rooms and never role secrets', async () => {
+  const { handler, store } = makeTestServer();
+  const create = (title, practice) => post(handler, { action: 'create', title, budget: 1900, practice }).then(json);
+  const fixture = await create('Curated sample', true);
+  const privateRoom = await create('Ordinary room', false);
+  const unlisted = await create('Unlisted practice', true);
+  await post(handler, { action: 'counter', id: fixture.room.id, token: fixture.token, amount: 900 });
+  await post(handler, { action: 'accept', id: fixture.room.id, token: fixture.token });
+  store.rooms.get(fixture.room.id).state.showcase = true;
+  store.showcaseRooms = async () => [...store.rooms.values()];
+  const data = await json(await handler(new Request('https://counteroffer.test/.netlify/functions/rooms?showcase=1')));
+  assert.deepEqual(data.rooms.map((room) => room.id), [fixture.room.id]);
+  assert.equal(data.rooms[0].role, 'spectator');
+  assert.equal(data.rooms[0].canAccept, false);
+  assert.doesNotMatch(JSON.stringify(data), /budget|floor|TokenHash|Ordinary room|Unlisted practice/);
+  assert.ok([privateRoom, unlisted].every(({ token }) => !JSON.stringify(data).includes(token)));
 });
 
 test('a room claims at most one AI round and recovers to a manual counter if the model fails', async () => {
@@ -218,7 +270,7 @@ test('a demo winner is visibly simulated and the room cannot be probed with repe
   const created = await json(await post(handler, {
     action: 'create', title: 'Practice quote', name: 'Buyer', budget: 1000, practice: true,
   }));
-  assert.equal(created.room.offers.length, 2);
+  assert.equal(created.room.offers.length, 3);
   assert.equal(created.room.offers.every((offer) => offer.isDemo), true);
 
   const noMatchResponse = await post(handler, {
