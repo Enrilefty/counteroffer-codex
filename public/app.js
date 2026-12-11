@@ -294,7 +294,7 @@
     const samples = el('div', 'sample-list');
     sampleJobs.forEach(function (job) {
       const sample = button('', 'sample-card', function () { createPracticeSample(job, sample); });
-      sample.setAttribute('aria-label', 'Start fictional practice: ' + job.title + ', with a $1,200 AI target.');
+      sample.setAttribute('aria-label', 'Start fictional practice: ' + job.title + ', with a ' + fmtMoney(job.target) + ' AI target.');
       sample.append(el('span', 'sample-icon', job.icon));
       const sampleCopy = el('span', 'sample-copy');
       sampleCopy.append(
@@ -646,7 +646,7 @@
     if (auto && auto.status === 'failed') box.append(el('p', 'practice-fallback-note', 'The AI round could not finish. This room is still available for a manual counter.'));
     const form = el('form', 'form-grid');
     const amount = moneyField(canUseAI ? 'ROUND TARGET' : 'YOUR COUNTER RATE', 'Enter a rate', 'amount');
-    if (state.room.practice && canUseAI) amount.input.value = '1200';
+    if (auto) amount.input.value = String(auto.target);
     form.append(amount.wrapper);
     const submit = button(canUseAI ? 'Run AI negotiation' : 'Send counter', 'primary-button');
     submit.type = 'submit';
