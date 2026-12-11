@@ -224,6 +224,8 @@
       const snapshot = JSON.stringify(payload.room);
       const changed = snapshot !== state.roomSnapshot;
       const recovered = Boolean(state.error);
+      const bidderUpdate = payload.room.role === 'seller' && payload.room.bidderResult &&
+        payload.room.bidderResult !== state.room?.bidderResult;
       state.room = payload.room;
       state.roomSnapshot = snapshot;
       if (payload.token) storeAuth(requestedRoomId, payload.token, payload.room.role);
@@ -231,6 +233,7 @@
       state.loading = false;
       if (state.replaying && state.replayIndex >= (Array.isArray(state.room.events) ? state.room.events.length : 0)) finishReplay();
       if (changed || recovered || !silent) renderRoomSafely();
+      if (bidderUpdate) showToast(payload.room.bidderResult);
     } catch (error) {
       state.loading = false;
       state.error = error.message || 'The room could not be loaded.';
@@ -537,7 +540,7 @@
 
     const intro = el('header', 'stage-intro');
     intro.append(el('p', 'eyebrow', 'THE STAGE'), el('h1', '', 'Watch a deal take shape.'),
-      el('p', '', 'Fictional AI-negotiated rooms replay their public offer trail. No real buyers, bidder keys, or private minimums appear here.'));
+      el('p', '', 'Watch AI agents bid on fictional jobs, then scan the QR to start a round on your phone.'));
     page.append(intro);
 
     if (state.stageLoading) {
@@ -600,8 +603,6 @@
       offers.append(row);
     });
     market.append(offers);
-    player.append(market);
-
     const ledger = el('section', 'stage-ledger activity-panel panel');
     const ledgerHead = el('div', 'section-head');
     const ledgerGroup = el('div');
@@ -612,16 +613,13 @@
     if (!events.length) ledger.append(el('div', 'activity-empty', 'This room has no public events to replay.'));
     else {
       const list = el('ol', 'activity-list');
-      events.forEach(function (event, index) {
-        if (index > state.stageEventIndex) return;
-        const item = el('li', 'activity-item' + (index === state.stageEventIndex ? ' active' : ''));
+      events.slice(Math.max(0, state.stageEventIndex - 2), state.stageEventIndex + 1).reverse().forEach(function (event, index) {
+        const item = el('li', 'activity-item' + (index === 0 ? ' active' : ''));
         item.append(el('span', 'activity-time', event.label), el('p', 'activity-text', event.text));
         list.append(item);
       });
       ledger.append(list);
     }
-    player.append(ledger);
-
     const controls = el('div', 'stage-controls');
     const back = button('← Back', 'outline-button', stepStageBack);
     back.dataset.stageFocus = 'stage-back';
@@ -630,7 +628,7 @@
     const skip = button('Skip →', 'outline-button', skipStage);
     skip.dataset.stageFocus = 'stage-skip';
     controls.append(back, toggle, skip);
-    player.append(controls);
+    player.append(controls, ledger, market);
     return player;
   }
 
@@ -1084,6 +1082,7 @@
     const panel = el('section', 'accepted-panel panel');
     panel.append(el('p', 'panel-kicker', 'AGREEMENT CONFIRMED'), el('h2', '', 'That’s a deal.'), el('div', 'accepted-rate', fmtMoney(winner.amount)));
     panel.append(el('div', 'accepted-name', winner.name ? 'WITH ' + winner.name.toUpperCase() : 'THE RATE IS LOCKED IN'));
+    if (room.role === 'seller' && room.bidderResult) panel.append(el('p', 'bidder-result', room.bidderResult));
     if (!room.practice && isNumericValue(room.savings)) panel.append(el('div', 'saving-chip', fmtMoney(room.savings) + ' SAVINGS VS OPENING ASK'));
     const controls = el('div', 'replay-controls');
     if (state.replaying) {
