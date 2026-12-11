@@ -3,10 +3,21 @@
 
   const API_URL = '/.netlify/functions/rooms';
   const POLL_MS = 1800;
+  const initialQuery = new URLSearchParams(window.location.search);
+  const initialRoomId = initialQuery.get('room') || '';
   const app = document.getElementById('app');
   const toast = document.getElementById('toast');
   const state = {
-    roomId: new URLSearchParams(window.location.search).get('room') || '',
+    roomId: initialRoomId,
+    stageMode: initialQuery.get('stage') === '1' && !initialRoomId,
+    showcaseRooms: [],
+    stageLoading: false,
+    stageError: '',
+    stageIndex: 0,
+    stageEventIndex: 0,
+    stagePlaying: false,
+    stageFinished: false,
+    stageTimer: null,
     room: null,
     token: '',
     viewer: getViewerId(),
@@ -170,12 +181,17 @@
 
   function updateUrl(id, replace) {
     const url = new URL(window.location.href);
-    if (id) url.searchParams.set('room', id);
+    if (id) {
+      url.searchParams.set('room', id);
+      url.searchParams.delete('stage');
+    }
     else url.searchParams.delete('room');
     window.history[replace ? 'replaceState' : 'pushState']({}, '', url.toString());
   }
 
   function startRoom(id) {
+    window.clearTimeout(state.stageTimer);
+    state.stageMode = false;
     window.clearTimeout(state.replayTimer);
     state.replaying = false;
     state.replayIndex = -1;
@@ -307,6 +323,14 @@
     });
     stack.append(create, divider, samples);
 
+    const stageDivider = el('div', 'entry-divider', 'OR WATCH THE STAGE DEMO');
+    const stageButton = button('', 'stage-entry', enterStage);
+    stageButton.append(el('span', 'stage-entry-icon', '▶'));
+    const stageCopy = el('span', 'stage-entry-copy');
+    stageCopy.append(el('strong', '', 'Watch AI deal replays'), el('span', '', 'THREE FICTIONAL ROOMS · NO REAL DEALS'));
+    stageButton.append(stageCopy, el('span', 'sample-arrow', '→'));
+    stack.append(stageDivider, stageButton);
+
     const join = el('div', 'join-line');
     const roomInput = inputField('text', 'Paste a room link or code', 'room', { autocomplete: 'off' });
     roomInput.setAttribute('aria-label', 'Paste a room link or room ID');
@@ -317,6 +341,349 @@
 
     layout.append(intro, stack);
     app.append(layout);
+  }
+
+  function updateStageUrl(replace) {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('room');
+    url.searchParams.set('stage', '1');
+    window.history[replace ? 'replaceState' : 'pushState']({}, '', url.toString());
+  }
+
+  function enterStage(replaceHistory) {
+    window.clearInterval(state.pollTimer);
+    window.clearTimeout(state.replayTimer);
+    window.clearTimeout(state.stageTimer);
+    state.replaying = false;
+    state.roomId = '';
+    state.room = null;
+    state.error = '';
+    state.stageMode = true;
+    state.stageLoading = true;
+    state.stageError = '';
+    state.stageIndex = 0;
+    state.stageEventIndex = 0;
+    state.stagePlaying = false;
+    state.stageFinished = false;
+    state.showcaseRooms = [];
+    updateStageUrl(Boolean(replaceHistory));
+    renderStage();
+    loadShowcase();
+  }
+
+  function leaveStage() {
+    window.clearTimeout(state.stageTimer);
+    state.stageMode = false;
+    state.stageLoading = false;
+    state.stagePlaying = false;
+    state.stageFinished = false;
+    const url = new URL(window.location.href);
+    url.searchParams.delete('stage');
+    url.searchParams.delete('room');
+    window.history.pushState({}, '', url.toString());
+    renderHome();
+  }
+
+  function normalizeShowcaseRoom(room) {
+    if (!room || typeof room !== 'object' || room.practice !== true) return null;
+    return {
+      title: typeof room.title === 'string' ? room.title : 'Fictional room',
+      practice: true,
+      phase: typeof room.phase === 'string' ? room.phase : 'closed',
+      offers: Array.isArray(room.offers) ? room.offers.map(function (offer) {
+        if (!offer || typeof offer !== 'object') return null;
+        return {
+          name: typeof offer.name === 'string' ? offer.name : 'A bidder',
+          amount: isNumericValue(offer.amount) ? Number(offer.amount) : null,
+          isDemo: offer.isDemo === true,
+          skills: typeof offer.skills === 'string' ? offer.skills : '',
+        };
+      }).filter(Boolean) : [],
+      events: Array.isArray(room.events) ? room.events.map(function (event) {
+        if (!event || typeof event !== 'object') return null;
+        return {
+          label: typeof event.label === 'string' ? event.label : 'ROOM UPDATE',
+          text: typeof event.text === 'string' ? event.text : '',
+        };
+      }).filter(Boolean) : [],
+      winner: room.winner && typeof room.winner === 'object' ? {
+        name: typeof room.winner.name === 'string' ? room.winner.name : '',
+        amount: isNumericValue(room.winner.amount) ? Number(room.winner.amount) : null,
+        isDemo: room.winner.isDemo === true,
+      } : null,
+    };
+  }
+
+  async function loadShowcase() {
+    if (!state.stageMode) return;
+    state.stageLoading = true;
+    state.stageError = '';
+    renderStage();
+    try {
+      const response = await fetch(API_URL + '?showcase=1', {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+        cache: 'no-store',
+        credentials: 'omit',
+      });
+      let payload = {};
+      try { payload = await response.json(); } catch (_) { payload = {}; }
+      if (!response.ok) throw new Error(payload && payload.error || 'Showcase service returned ' + response.status + '.');
+      if (!payload || !Array.isArray(payload.rooms)) throw new Error('Showcase service returned no room list.');
+      const rooms = payload.rooms.map(normalizeShowcaseRoom).filter(Boolean);
+      if (!rooms.length) throw new Error('No curated stage rooms are available yet.');
+      if (!state.stageMode) return;
+      state.showcaseRooms = rooms;
+      state.stageIndex = 0;
+      state.stageEventIndex = 0;
+      state.stageLoading = false;
+      state.stagePlaying = true;
+      state.stageFinished = false;
+      renderStage();
+      scheduleStageTick();
+    } catch (error) {
+      if (!state.stageMode) return;
+      state.stageLoading = false;
+      state.stageError = error.message || 'Could not load stage rooms.';
+      renderStage();
+    }
+  }
+
+  function stageRoom() {
+    return state.showcaseRooms[state.stageIndex] || null;
+  }
+
+  function stageEvents() {
+    const room = stageRoom();
+    return room && Array.isArray(room.events) ? room.events : [];
+  }
+
+  function scheduleStageTick() {
+    window.clearTimeout(state.stageTimer);
+    if (!state.stageMode || !state.stagePlaying) return;
+    state.stageTimer = window.setTimeout(function () {
+      const events = stageEvents();
+      if (state.stageEventIndex < events.length - 1) {
+        state.stageEventIndex += 1;
+      } else if (state.stageIndex < state.showcaseRooms.length - 1) {
+        state.stageIndex += 1;
+        state.stageEventIndex = 0;
+      } else {
+        state.stageIndex = 0;
+        state.stageEventIndex = 0;
+      }
+      renderStage();
+      scheduleStageTick();
+    }, 1250);
+  }
+
+  function toggleStagePlayback() {
+    if (state.stagePlaying) {
+      state.stagePlaying = false;
+      window.clearTimeout(state.stageTimer);
+    } else {
+      if (state.stageFinished) {
+        state.stageIndex = 0;
+        state.stageEventIndex = 0;
+        state.stageFinished = false;
+      }
+      state.stagePlaying = true;
+      scheduleStageTick();
+    }
+    renderStage();
+  }
+
+  function stepStageBack() {
+    if (state.stageEventIndex > 0) state.stageEventIndex -= 1;
+    else if (state.showcaseRooms.length) {
+      state.stageIndex = (state.stageIndex - 1 + state.showcaseRooms.length) % state.showcaseRooms.length;
+      state.stageEventIndex = Math.max(0, stageEvents().length - 1);
+    }
+    state.stageFinished = false;
+    renderStage();
+    scheduleStageTick();
+  }
+
+  function skipStage() {
+    const events = stageEvents();
+    if (state.stageEventIndex < events.length - 1) state.stageEventIndex += 1;
+    else if (state.showcaseRooms.length) {
+      state.stageIndex = (state.stageIndex + 1) % state.showcaseRooms.length;
+      state.stageEventIndex = 0;
+    }
+    renderStage();
+    scheduleStageTick();
+  }
+
+  function selectStageRoom(index) {
+    if (index < 0 || index >= state.showcaseRooms.length) return;
+    window.clearTimeout(state.stageTimer);
+    state.stageIndex = index;
+    state.stageEventIndex = 0;
+    state.stagePlaying = false;
+    state.stageFinished = false;
+    renderStage();
+  }
+
+  function renderStage() {
+    const active = document.activeElement;
+    const focusKey = app.contains(active) && active ? active.dataset.stageFocus || '' : '';
+    app.replaceChildren();
+    const page = el('div', 'stage-page');
+    const toolbar = el('div', 'stage-toolbar');
+    const backHome = button('← Back to Counteroffer', 'back-link', leaveStage);
+    toolbar.append(backHome, el('span', 'stage-mode-label', 'PROJECTOR VIEW · PUBLIC DEMOS'));
+    page.append(toolbar);
+
+    const intro = el('header', 'stage-intro');
+    intro.append(el('p', 'eyebrow', 'THE STAGE'), el('h1', '', 'Watch a deal take shape.'),
+      el('p', '', 'Fictional AI-negotiated rooms replay their public offer trail. No real buyers, bidder keys, or private minimums appear here.'));
+    page.append(intro);
+
+    if (state.stageLoading) {
+      const loading = el('div', 'loading-card panel stage-loading');
+      loading.append(el('div', 'loading-orbit'), el('h2', '', 'Loading the demo rooms…'), el('p', '', 'Fetching the curated public showcase.'));
+      page.append(loading);
+    } else if (state.stageError) {
+      const error = el('section', 'stage-error panel');
+      error.append(el('h2', '', 'The stage is taking a breath.'), el('p', '', state.stageError), button('Try again', 'primary-button', loadShowcase));
+      page.append(error);
+    } else if (stageRoom()) {
+      const layout = el('div', 'stage-layout');
+      layout.append(renderStagePlayer(stageRoom()), renderStageRail());
+      page.append(layout);
+    }
+    app.append(page);
+    if (focusKey) {
+      const nextFocus = Array.from(app.querySelectorAll('[data-stage-focus]')).find(function (node) { return node.dataset.stageFocus === focusKey; });
+      if (nextFocus) nextFocus.focus({ preventScroll: true });
+    }
+  }
+
+  function renderStagePlayer(room) {
+    const player = el('section', 'stage-player');
+    const head = el('div', 'stage-room-head room-head');
+    const heading = el('div', 'room-heading-wrap');
+    heading.append(el('p', 'eyebrow', 'FICTIONAL ROOM · AI NEGOTIATION'));
+    heading.append(el('h2', 'room-title', room.title));
+    const meta = el('div', 'room-meta');
+    meta.append(el('span', 'room-meta-chip practice', 'PRACTICE · SIMULATED DEAL'));
+    meta.append(el('span', 'room-meta-chip', 'ROOM ' + (state.stageIndex + 1) + ' OF ' + state.showcaseRooms.length));
+    heading.append(meta);
+    const phase = el('div', 'room-live');
+    phase.append(el('span', 'status-pip'), el('span', '', String(room.phase || 'closed').toUpperCase()));
+    head.append(heading, phase);
+    player.append(head);
+
+    const result = el('div', 'stage-result-row');
+    if (room.winner && isNumericValue(room.winner.amount)) {
+      result.append(el('span', 'stage-result-label', 'LEADING OFFER'), el('strong', '', fmtMoney(room.winner.amount)), el('span', 'stage-result-name', room.winner.name || 'Demo bidder'));
+    } else {
+      result.append(el('span', 'stage-result-label', 'ROUND RESULT'), el('strong', '', 'No eligible offer'), el('span', 'stage-result-name', 'See the public ledger'));
+    }
+    player.append(result);
+
+    const market = el('section', 'stage-market panel');
+    const offerHead = el('div', 'section-head');
+    const offerGroup = el('div');
+    offerGroup.append(el('h3', '', 'The bidders'));
+    offerHead.append(offerGroup, el('span', 'offer-count', room.offers.length + (room.offers.length === 1 ? ' OFFER' : ' OFFERS')));
+    market.append(offerHead);
+    const offers = el('div', 'offer-list');
+    room.offers.forEach(function (offer) {
+      const row = el('article', 'offer-row');
+      const nameGroup = el('div');
+      nameGroup.append(el('div', 'offer-name', offer.name), el('span', 'offer-kind', offer.isDemo ? 'DEMO BIDDER' : 'BIDDER'));
+      if (offer.skills.trim()) nameGroup.append(el('span', 'offer-skills', offer.skills));
+      row.append(nameGroup, el('div', 'offer-amount', isNumericValue(offer.amount) ? fmtMoney(offer.amount) : '—'));
+      row.append(el('span', 'offer-demo', 'FICTIONAL'));
+      offers.append(row);
+    });
+    market.append(offers);
+    player.append(market);
+
+    const ledger = el('section', 'stage-ledger activity-panel panel');
+    const ledgerHead = el('div', 'section-head');
+    const ledgerGroup = el('div');
+    ledgerGroup.append(el('p', 'section-label', 'PUBLIC ROOM NOTES'), el('h3', '', 'Negotiation replay'));
+    ledgerHead.append(ledgerGroup, el('span', 'offer-count', state.stagePlaying ? 'PLAYING' : (state.stageFinished ? 'COMPLETE' : 'PAUSED')));
+    ledger.append(ledgerHead);
+    const events = room.events;
+    if (!events.length) ledger.append(el('div', 'activity-empty', 'This room has no public events to replay.'));
+    else {
+      const list = el('ol', 'activity-list');
+      events.forEach(function (event, index) {
+        if (index > state.stageEventIndex) return;
+        const item = el('li', 'activity-item' + (index === state.stageEventIndex ? ' active' : ''));
+        item.append(el('span', 'activity-time', event.label), el('p', 'activity-text', event.text));
+        list.append(item);
+      });
+      ledger.append(list);
+    }
+    player.append(ledger);
+
+    const controls = el('div', 'stage-controls');
+    const back = button('← Back', 'outline-button', stepStageBack);
+    back.dataset.stageFocus = 'stage-back';
+    const toggle = button(state.stagePlaying ? 'Pause replay' : (state.stageFinished ? 'Replay stage' : 'Resume replay'), 'primary-button stage-play-button', toggleStagePlayback);
+    toggle.dataset.stageFocus = 'stage-toggle';
+    const skip = button('Skip →', 'outline-button', skipStage);
+    skip.dataset.stageFocus = 'stage-skip';
+    controls.append(back, toggle, skip);
+    player.append(controls);
+    return player;
+  }
+
+  function renderStageRail() {
+    const rail = el('aside', 'stage-rail');
+    const invite = el('section', 'stage-invite panel');
+    invite.append(el('p', 'panel-kicker', 'JOIN FROM YOUR PHONE'), el('h2', 'panel-title', 'Start your own room'));
+    const appUrl = window.location.origin + '/';
+    try {
+      const image = el('img', 'stage-invite-qr');
+      image.src = roomShareQrDataUrl(appUrl);
+      image.alt = 'QR code that opens Counteroffer on the app home page.';
+      invite.append(image);
+    } catch (_) {
+      invite.append(el('p', 'stage-qr-error', 'QR code is not available in this browser.'));
+    }
+    invite.append(el('p', 'stage-invite-copy', 'Scan to open Counteroffer on your phone and create a private practice or live room.'));
+    const share = button('Share or copy app link', 'outline-button stage-share-button', function () {
+      openShareSheet({
+        url: appUrl,
+        title: 'Start your own room',
+        description: 'Open Counteroffer on your phone to create a room of your own.',
+        caption: 'APP HOME · NO ROOM KEY',
+        shareTitle: 'Counteroffer',
+        shareText: 'Open Counteroffer and start your own negotiation room.',
+        copyLabel: 'Copy app link',
+      });
+    });
+    share.dataset.stageFocus = 'stage-invite-share';
+    invite.append(share);
+    rail.append(invite);
+
+    const shortlist = el('section', 'stage-shortlist panel');
+    const head = el('div', 'section-head');
+    const shortlistHead = el('div');
+    shortlistHead.append(el('p', 'section-label', 'CURATED SHOWCASE'), el('h2', '', 'Room shortlist'));
+    head.append(shortlistHead, el('span', 'offer-count', state.showcaseRooms.length + ' ROOMS'));
+    shortlist.append(head);
+    const list = el('div', 'stage-shortlist-list');
+    state.showcaseRooms.forEach(function (room, index) {
+      const item = button('', 'stage-shortlist-item' + (index === state.stageIndex ? ' selected' : ''), function () { selectStageRoom(index); });
+      item.dataset.stageFocus = 'stage-select-' + index;
+      item.setAttribute('aria-pressed', index === state.stageIndex ? 'true' : 'false');
+      const copy = el('span', 'stage-shortlist-copy');
+      copy.append(el('strong', '', room.title), el('span', '', room.winner && room.winner.name
+        ? room.winner.name + (isNumericValue(room.winner.amount) ? ' · ' + fmtMoney(room.winner.amount) : '')
+        : 'Fictional AI round'));
+      item.append(copy, el('span', 'stage-shortlist-arrow', '→'));
+      list.append(item);
+    });
+    shortlist.append(list);
+    rail.append(shortlist);
+    return rail;
   }
 
   async function createRoom(data, sourceButton, busyLabel) {
@@ -834,7 +1201,7 @@
         }
       }));
     }
-    actions.append(button('Copy room link', 'outline-button share-copy-button', function () { copyRoomLink(link); }));
+    actions.append(button(settings.copyLabel || 'Copy room link', 'outline-button share-copy-button', function () { copyRoomLink(link); }));
     body.append(qrCard, actions);
     card.append(body);
     dialog.append(card);
@@ -952,14 +1319,29 @@
   }
 
   function render() {
-    if (!state.roomId) renderHome();
+    if (state.stageMode) renderStage();
+    else if (!state.roomId) renderHome();
     else if (state.loading && !state.room) renderLoading();
     else renderRoom();
   }
 
   window.addEventListener('popstate', function () {
-    const nextId = new URLSearchParams(window.location.search).get('room') || '';
-    if (nextId === state.roomId) return;
+    const params = new URLSearchParams(window.location.search);
+    const nextId = params.get('room') || '';
+    const nextStage = params.get('stage') === '1' && !nextId;
+    if (nextStage) {
+      if (!state.stageMode) enterStage(true);
+      return;
+    }
+    const wasStage = state.stageMode;
+    if (wasStage) {
+      window.clearTimeout(state.stageTimer);
+      state.stageMode = false;
+      state.stageLoading = false;
+      state.stagePlaying = false;
+      state.stageFinished = false;
+    }
+    if (nextId === state.roomId && !wasStage) return;
     window.clearInterval(state.pollTimer);
     window.clearTimeout(state.replayTimer);
     state.replaying = false;
@@ -984,7 +1366,9 @@
     }, 0);
   });
 
-  if (state.roomId) {
+  if (state.stageMode) {
+    enterStage(true);
+  } else if (state.roomId) {
     state.token = readToken(state.roomId);
     state.loading = true;
     renderLoading();
