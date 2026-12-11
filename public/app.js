@@ -23,7 +23,14 @@
     polling: false,
     practiceProfile: null,
     practiceProfileRoomId: '',
+    practiceAuto: null,
   };
+
+  const sampleJobs = [
+    { title: 'Cafe menu and takeaway packaging', category: 'BRAND DESIGN', icon: 'M', target: 1200, budget: 1700 },
+    { title: 'Supabase approval dashboard', category: 'WEB DEVELOPMENT', icon: 'S', target: 1200, budget: 1700 },
+    { title: 'Launch video subtitles and edit', category: 'VIDEO PRODUCTION', icon: 'V', target: 1200, budget: 1700 },
+  ];
 
   function getViewerId() {
     try {
@@ -136,7 +143,7 @@
     }
     let response;
     const controller = new AbortController();
-    const requestTimeout = window.setTimeout(function () { controller.abort(); }, params.action === 'negotiate' ? 26000 : 9000);
+    const requestTimeout = window.setTimeout(function () { controller.abort(); }, params.action === 'negotiate' ? 37000 : 9000);
     options.signal = controller.signal;
     try {
       response = await fetch(url, options);
@@ -223,7 +230,11 @@
     app.replaceChildren();
     const outer = el('section', 'loading-view');
     const card = el('div', 'loading-card panel');
-    card.append(el('div', 'loading-orbit'), el('h1', '', 'Opening the room…'), el('p', '', 'Checking the latest offers and who is here.'));
+    const auto = currentPracticeAuto();
+    card.append(el('div', 'loading-orbit'), el('h1', '', auto && auto.status === 'pending' ? 'Starting the sample round…' : 'Opening the room…'));
+    card.append(el('p', '', auto && auto.status === 'pending'
+      ? 'The AI is testing the public ' + fmtMoney(auto.target) + ' target. If the round cannot finish, a manual counter option will be available.'
+      : 'Checking the latest offers and who is here.'));
     outer.append(card);
     app.append(outer);
   }
@@ -280,17 +291,21 @@
     create.append(form, el('p', 'microcopy', 'You hold the buyer key. Share the link only with people you want in the room.'));
 
     const divider = el('div', 'entry-divider', 'OR START WITH A SAMPLE');
-    const sample = button('', 'sample-card', function () {
-      const optionalName = name.value.trim();
-      state.practiceProfile = null;
-      state.practiceProfileRoomId = '';
-      createRoom({ title: 'Weekend catering pop-up', name: optionalName, budget: 1000, practice: true }, sample, 'Building practice room…');
+    const samples = el('div', 'sample-list');
+    sampleJobs.forEach(function (job) {
+      const sample = button('', 'sample-card', function () { createPracticeSample(job, sample); });
+      sample.setAttribute('aria-label', 'Start fictional practice: ' + job.title + ', with a $1,200 AI target.');
+      sample.append(el('span', 'sample-icon', job.icon));
+      const sampleCopy = el('span', 'sample-copy');
+      sampleCopy.append(
+        el('strong', '', job.title),
+        el('span', 'sample-detail', job.category + ' · FICTIONAL PRACTICE'),
+        el('span', 'sample-target', 'AI target ' + fmtMoney(job.target) + ' · Private max ' + fmtMoney(job.budget)),
+      );
+      sample.append(sampleCopy, el('span', 'sample-arrow', '→'));
+      samples.append(sample);
     });
-    sample.append(el('span', 'sample-icon', '↔'));
-    const sampleCopy = el('span', 'sample-copy');
-    sampleCopy.append(el('strong', '', 'Try a fictional room'), el('span', '', 'PRACTICE ONLY · ONE TAP · NO PROFILE NEEDED'));
-    sample.append(sampleCopy, el('span', 'sample-arrow', '→'));
-    stack.append(create, divider, sample);
+    stack.append(create, divider, samples);
 
     const join = el('div', 'join-line');
     const roomInput = inputField('text', 'Paste a room link or code', 'room', { autocomplete: 'off' });
@@ -312,6 +327,7 @@
     sourceButton.setAttribute('aria-busy', 'true');
     sourceButton.setAttribute('aria-label', busyLabel);
     try {
+      state.practiceAuto = null;
       const payload = await request('POST', Object.assign({ action: 'create' }, data));
       if (!payload.room || !payload.room.id) throw new Error('Room service did not return a room ID.');
       state.room = payload.room;
@@ -329,6 +345,59 @@
     }
   }
 
+  async function createPracticeSample(job, sourceButton) {
+    if (state.busy) return;
+    state.busy = true;
+    sourceButton.disabled = true;
+    sourceButton.classList.add('is-busy');
+    sourceButton.setAttribute('aria-busy', 'true');
+    let roomId = '';
+    try {
+      state.practiceProfile = null;
+      state.practiceProfileRoomId = '';
+      const created = await request('POST', {
+        action: 'create', title: job.title, budget: job.budget, practice: true,
+      });
+      if (!created.room || !created.room.id || !created.token) throw new Error('Practice room did not return its buyer key.');
+      roomId = created.room.id;
+      state.practiceAuto = { roomId, status: 'pending', target: job.target, message: '' };
+      storeAuth(roomId, created.token, created.room.role || 'buyer');
+      startRoom(roomId);
+      showToast('Practice room opened. AI is negotiating at ' + fmtMoney(job.target) + '.');
+
+      try {
+        const result = await request('POST', { action: 'negotiate', id: roomId, token: created.token, amount: job.target });
+        if (state.practiceAuto && state.practiceAuto.roomId === roomId) state.practiceAuto.status = 'complete';
+        if (state.roomId === roomId) {
+          useActionResult(result);
+          showToast(result.room && result.room.winner ? 'Practice round ready to review.' : 'Practice round finished. See the room ledger.');
+        }
+      } catch (error) {
+        if (state.practiceAuto && state.practiceAuto.roomId === roomId) {
+          state.practiceAuto.status = 'failed';
+          state.practiceAuto.message = error.message || 'The AI round could not finish.';
+        }
+        if (state.roomId === roomId) {
+          await refreshRoom(false);
+          showToast('AI could not finish this round. Check the room for a manual counter option.');
+        }
+      }
+    } catch (error) {
+      if (roomId) {
+        storeAuth(roomId, readToken(roomId), 'buyer');
+        startRoom(roomId);
+        showToast('Practice room opened, but its AI round could not be staged.');
+      } else {
+        showToast(error.message || 'Could not open the practice room.');
+        sourceButton.disabled = false;
+        sourceButton.classList.remove('is-busy');
+        sourceButton.removeAttribute('aria-busy');
+      }
+    } finally {
+      state.busy = false;
+    }
+  }
+
   async function createPracticeWithBidder(profile, sourceButton) {
     if (state.busy) return;
     state.busy = true;
@@ -341,18 +410,18 @@
     let sellerToken = '';
     let practiceMessage = 'Practice room is open with your bidder profile.';
     try {
-      const created = await request('POST', { action: 'create', title: 'Weekend catering pop-up', name: 'Sample buyer', budget: 1000, practice: true });
+      const created = await request('POST', { action: 'create', title: 'Independent services project', name: 'Sample buyer', budget: 1700, practice: true });
       if (!created.room || !created.room.id || !created.token) throw new Error('Practice room did not return its buyer key.');
       roomId = created.room.id;
       buyerToken = created.token;
 
-      const joined = await request('POST', { action: 'join', id: roomId, name: profile.name, floor: profile.floor, ask: profile.ask });
+      const joined = await request('POST', { action: 'join', id: roomId, name: profile.name, floor: profile.floor, ask: profile.ask, skills: profile.skills || '' });
       if (!joined.room || !joined.token) throw new Error('Practice room opened, but the bidder profile could not be posted.');
       sellerToken = joined.token;
 
-      // The practice offer is capped at $850 and uses only the bidder's public ask.
+      // Keep the public target at or below the bidder's opening ask and the sample budget.
       try {
-        const counter = await request('POST', { action: 'negotiate', id: roomId, token: buyerToken, amount: Math.min(850, profile.ask) });
+        const counter = await request('POST', { action: 'negotiate', id: roomId, token: buyerToken, amount: Math.min(1200, profile.ask) });
         if (counter.room && counter.room.winner && !counter.room.winner.isDemo) {
           practiceMessage = 'Your AI bidder has a sample offer to review.';
         } else if (counter.room && counter.room.winner) {
@@ -364,7 +433,7 @@
         practiceMessage = 'Your profile was added. The sample counter could not be staged.';
       }
 
-      state.practiceProfile = { name: profile.name, floor: profile.floor, ask: profile.ask };
+      state.practiceProfile = { name: profile.name, floor: profile.floor, ask: profile.ask, skills: profile.skills || '' };
       state.practiceProfileRoomId = roomId;
       storeAuth(roomId, sellerToken, joined.room.role || 'seller');
       startRoom(roomId);
@@ -373,7 +442,7 @@
       if (roomId && buyerToken) {
         storeAuth(roomId, sellerToken || buyerToken, sellerToken ? 'seller' : 'buyer');
         if (sellerToken) {
-          state.practiceProfile = { name: profile.name, floor: profile.floor, ask: profile.ask };
+          state.practiceProfile = { name: profile.name, floor: profile.floor, ask: profile.ask, skills: profile.skills || '' };
           state.practiceProfileRoomId = roomId;
         }
         startRoom(roomId);
@@ -402,6 +471,10 @@
   }
 
   function roleOf(room) { return room && (room.role === 'buyer' || room.role === 'seller') ? room.role : 'spectator'; }
+
+  function currentPracticeAuto() {
+    return state.practiceAuto && state.practiceAuto.roomId === state.roomId ? state.practiceAuto : null;
+  }
 
   function renderRoom() {
     if (state.loading && !state.room) return renderLoading();
@@ -441,7 +514,7 @@
       sideCol.append(renderActivity());
     } else {
       if (role === 'spectator' && state.room.phase !== 'accepted' && state.room.canJoin === true) sideCol.append(renderJoinBox());
-      else if (role === 'buyer' && state.room.canCounter === true) sideCol.append(renderCounterBox());
+      else if (role === 'buyer' && (state.room.canCounter === true || (currentPracticeAuto() && currentPracticeAuto().status === 'pending'))) sideCol.append(renderCounterBox());
       else sideCol.append(renderRoleNote());
       if (state.room.phase === 'offered' && role !== 'spectator' && state.room.canAccept === true) sideCol.append(renderAcceptBox());
       sideCol.append(renderActivity());
@@ -503,6 +576,7 @@
       const row = el('article', 'offer-row');
       const nameGroup = el('div');
       nameGroup.append(el('div', 'offer-name', offer.name || 'A bidder'), el('span', 'offer-kind', offer.name && offer.name === room.buyerName ? 'BUYER COUNTER' : 'OPENING ASK'));
+      if (typeof offer.skills === 'string' && offer.skills.trim()) nameGroup.append(el('span', 'offer-skills', offer.skills.trim()));
       row.append(nameGroup, el('div', 'offer-amount', fmtMoney(offer.amount)));
       if (offer.isDemo) row.append(el('span', 'offer-demo', 'PRACTICE'));
       else row.append(el('span', 'offer-demo', 'RATE'));
@@ -519,7 +593,9 @@
     const name = inputField('text', 'Your name or shop', 'name', { required: true, autocomplete: 'name' });
     const floor = moneyField('YOUR FLOOR', 'Minimum rate', 'floor');
     const ask = moneyField('OPENING ASK', 'Your first rate', 'ask');
-    form.append(labelForInput('BIDDER NAME', name), floor.wrapper, ask.wrapper);
+    const skills = inputField('text', 'e.g. Brand design, menus, packaging', 'skills', { autocomplete: 'off' });
+    skills.maxLength = 140;
+    form.append(labelForInput('BIDDER NAME', name), floor.wrapper, ask.wrapper, labelForInput('PUBLIC SKILLS SUMMARY (OPTIONAL)', skills, 'wide'));
     const actions = el('div', 'form-actions');
     const submit = button('Join and post your rate', 'primary-button', null, false);
     submit.type = 'submit';
@@ -527,11 +603,11 @@
     actions.append(submit);
     const practice = button('Practice first with this profile →', 'practice-action', function () {
       if (positiveInteger(floor.input.value) > positiveInteger(ask.input.value)) return showToast('Your floor cannot be higher than your opening ask.');
-      createPracticeWithBidder({ name: name.value.trim(), floor: positiveInteger(floor.input.value), ask: positiveInteger(ask.input.value) }, practice);
+      createPracticeWithBidder({ name: name.value.trim(), floor: positiveInteger(floor.input.value), ask: positiveInteger(ask.input.value), skills: skills.value.trim() }, practice);
     }, true);
     practice.dataset.practice = 'true';
     actions.append(practice);
-    form.append(actions, el('p', 'form-hint', 'Your floor stays private. Only your opening ask appears in the room.'));
+    form.append(actions, el('p', 'form-hint', 'Your floor stays private. Your ask and public skills are visible in the room; skills may also be used by AI.'));
     [name, floor.input, ask.input].forEach(function (input) {
       input.addEventListener('input', function () { practice.disabled = !(name.value.trim() && positiveInteger(floor.input.value) && positiveInteger(ask.input.value) && positiveInteger(floor.input.value) <= positiveInteger(ask.input.value)); });
     });
@@ -543,7 +619,7 @@
       state.busy = true;
       toggleButton(submit, true, 'Joining the room…');
       try {
-        const payload = await request('POST', { action: 'join', id: state.roomId, name: name.value.trim(), floor: positiveInteger(floor.input.value), ask: positiveInteger(ask.input.value) });
+        const payload = await request('POST', { action: 'join', id: state.roomId, name: name.value.trim(), floor: positiveInteger(floor.input.value), ask: positiveInteger(ask.input.value), skills: skills.value.trim() });
         useActionResult(payload);
         showToast('Your opening rate is on the floor.');
       } catch (error) {
@@ -557,13 +633,20 @@
 
   function renderCounterBox() {
     const box = el('section', 'counter-box panel');
+    const auto = currentPracticeAuto();
+    if (auto && auto.status === 'pending') {
+      box.append(el('p', 'panel-kicker', 'FICTIONAL AI ROUND'), el('h2', 'panel-title', 'Agents are negotiating'),
+        el('p', 'microcopy auto-practice-copy', 'The public target is ' + fmtMoney(auto.target) + '. Your private maximum stays with the server. If AI cannot finish, a manual counter will appear here.'));
+      return box;
+    }
     const canUseAI = state.room.canNegotiate === true;
     box.append(el('p', 'panel-kicker', 'YOUR MOVE AS BUYER'), el('h2', 'panel-title', canUseAI ? 'Let the agents negotiate' : 'Send a manual counter'));
     const copy = canUseAI ? 'Set the most you’d authorize for this round. Agents use that figure and public asks. Your private budget and bidder minimums stay with the server.' : 'Enter the rate you would meet. Bidders can decide whether it works.';
     box.append(el('p', 'microcopy', copy));
+    if (auto && auto.status === 'failed') box.append(el('p', 'practice-fallback-note', 'The AI round could not finish. This room is still available for a manual counter.'));
     const form = el('form', 'form-grid');
     const amount = moneyField(canUseAI ? 'ROUND TARGET' : 'YOUR COUNTER RATE', 'Enter a rate', 'amount');
-    if (state.room.practice && canUseAI) amount.input.value = '850';
+    if (state.room.practice && canUseAI) amount.input.value = '1200';
     form.append(amount.wrapper);
     const submit = button(canUseAI ? 'Run AI negotiation' : 'Send counter', 'primary-button');
     submit.type = 'submit';
@@ -589,12 +672,18 @@
 
   function renderRoleNote() {
     const note = el('section', 'role-note panel');
-    if (state.room.negotiating) {
+    const auto = currentPracticeAuto();
+    if (auto && auto.status === 'failed' && roleOf(state.room) === 'buyer') {
+      note.append(el('h2', 'note-title', 'AI result needs a status check.'), el('p', '', auto.message || 'The AI round could not finish. Check whether the room is still open; a manual counter will appear when available.'), button('Check room status', 'outline-button', function () { refreshRoom(false); }));
+    } else if (state.room.negotiating) {
       note.append(el('h2', 'note-title', 'Agents are negotiating.'), el('p', '', 'Their opening offer and final quotes will appear in the ledger.'));
     } else if (state.room.phase === 'offered' && !state.room.winner) {
       note.append(el('h2', 'note-title', 'No agreement this round.'), el('p', '', 'Open a new room to try different terms.'));
     } else if (roleOf(state.room) === 'seller') {
       note.append(el('h2', 'note-title', 'You are in the room.'), el('p', '', 'Your rate is visible to the buyer. Watch for a counter, then confirm the agreement if it works for you.'), el('span', 'note-tag', 'BIDDER VIEW'));
+      if (typeof state.room.bidderResult === 'string' && state.room.bidderResult.trim()) {
+        note.append(el('p', 'bidder-result', state.room.bidderResult.trim()));
+      }
     } else if (roleOf(state.room) === 'buyer') {
       note.append(el('h2', 'note-title', 'Waiting for an opening rate.'), el('p', '', 'A bidder needs to post a rate before you can send a counter.'), el('span', 'note-tag', 'BUYER VIEW'));
     } else {
@@ -636,7 +725,7 @@
     }
     const practiceButton = button(state.practiceProfileRoomId === state.roomId ? 'Run the same bidder practice →' : 'Try a practice room →', 'practice-after', function () {
       if (state.practiceProfile && state.practiceProfileRoomId === state.roomId) createPracticeWithBidder(state.practiceProfile, practiceButton);
-      else createRoom({ title: 'Weekend catering pop-up', name: 'Sample buyer', budget: 1000, practice: true }, practiceButton, 'Opening practice…');
+      else createPracticeSample(sampleJobs[0], practiceButton);
     });
     panel.append(controls, practiceButton);
     return panel;
@@ -645,8 +734,7 @@
   function renderPracticeNote() {
     const note = el('section', 'role-note panel');
     note.append(el('h2', 'note-title', 'Room still warming up?'), el('p', '', 'Try a fictional practice room while the first rates come in. The sample is clearly marked and stays simulated.'), button('Open a practice room →', 'practice-after', function () {
-      const name = state.room.buyerName || '';
-      createRoom({ title: 'Weekend catering pop-up', name: 'Sample buyer', budget: 1000, practice: true }, note.lastChild, 'Opening practice…');
+      createPracticeSample(sampleJobs[0], note.lastChild);
     }));
     return note;
   }
