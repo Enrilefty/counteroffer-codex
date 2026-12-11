@@ -1,0 +1,670 @@
+(function () {
+  'use strict';
+
+  const API_URL = '/.netlify/functions/rooms';
+  const POLL_MS = 1800;
+  const app = document.getElementById('app');
+  const toast = document.getElementById('toast');
+  const state = {
+    roomId: new URLSearchParams(window.location.search).get('room') || '',
+    room: null,
+    token: '',
+    viewer: getViewerId(),
+    loading: false,
+    busy: false,
+    error: '',
+    replaying: false,
+    replayIndex: -1,
+    replayTimer: null,
+    pollTimer: null,
+    toastTimer: null,
+  };
+
+  function getViewerId() {
+    try {
+      let value = sessionStorage.getItem('counteroffer.viewer');
+      if (!value) {
+        value = makeId();
+        sessionStorage.setItem('counteroffer.viewer', value);
+      }
+      return value;
+    } catch (_) {
+      return makeId();
+    }
+  }
+
+  function makeId() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+      const r = Math.random() * 16 | 0;
+      return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+    });
+  }
+
+  function tokenKey(id) { return 'counteroffer.room.' + id + '.token'; }
+  function roleKey(id) { return 'counteroffer.room.' + id + '.role'; }
+
+  function readToken(id) {
+    if (!id) return '';
+    try { return localStorage.getItem(tokenKey(id)) || ''; } catch (_) { return ''; }
+  }
+
+  function storeAuth(id, token, role) {
+    if (!id) return;
+    try {
+      if (token) localStorage.setItem(tokenKey(id), token);
+      if (role) localStorage.setItem(roleKey(id), role);
+    } catch (_) {
+      showToast('This browser could not save your room key. Keep this tab open.');
+    }
+    if (token) state.token = token;
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function button(label, className, action, disabled) {
+    const node = el('button', className, label);
+    node.type = 'button';
+    if (action) node.addEventListener('click', action);
+    if (disabled) node.disabled = true;
+    return node;
+  }
+
+  function labelForInput(labelText, input, className) {
+    const wrap = el('label', 'field' + (className ? ' ' + className : ''));
+    wrap.append(el('span', 'field-label', labelText), input);
+    return wrap;
+  }
+
+  function inputField(type, placeholder, name, options) {
+    const input = el('input', 'text-input');
+    input.type = type;
+    input.name = name;
+    input.placeholder = placeholder || '';
+    input.autocomplete = options && options.autocomplete ? options.autocomplete : 'off';
+    if (options && options.min !== undefined) input.min = options.min;
+    if (options && options.max !== undefined) input.max = options.max;
+    if (options && options.step !== undefined) input.step = options.step;
+    if (options && options.required) input.required = true;
+    if (options && options.value) input.value = options.value;
+    if (options && options.inputmode) input.inputMode = options.inputmode;
+    return input;
+  }
+
+  function moneyField(labelText, placeholder, name) {
+    const input = inputField('number', placeholder, name, { min: '1', max: '999999', step: '1', required: true, inputmode: 'numeric' });
+    const wrap = el('div', 'money-wrap');
+    wrap.append(el('span', 'money-sign', '$'), input);
+    return { wrapper: labelForInput(labelText, wrap), input };
+  }
+
+  function fmtMoney(amount) {
+    const value = Number(amount);
+    if (!Number.isFinite(value)) return '—';
+    return '$' + Math.round(value).toLocaleString('en-US');
+  }
+
+  function showToast(message) {
+    toast.textContent = message;
+    toast.classList.add('visible');
+    window.clearTimeout(state.toastTimer);
+    state.toastTimer = window.setTimeout(function () { toast.classList.remove('visible'); }, 2600);
+  }
+
+  async function request(method, params) {
+    const headers = {};
+    const options = { method, headers };
+    let url = API_URL;
+    if (method === 'GET') {
+      const query = new URLSearchParams({ id: params.id, viewer: state.viewer });
+      url += '?' + query.toString();
+      const auth = readToken(params.id) || state.token;
+      if (auth) headers['x-room-token'] = auth;
+    } else {
+      headers['content-type'] = 'application/json';
+      options.body = JSON.stringify(params);
+    }
+    let response;
+    try {
+      response = await fetch(url, options);
+    } catch (error) {
+      throw new Error('Could not reach the rooms service. The backend may not be configured yet.');
+    }
+    let payload;
+    try { payload = await response.json(); } catch (_) { payload = {}; }
+    if (!response.ok || (payload && payload.error)) {
+      const message = payload && typeof payload.error === 'string' ? payload.error : 'Room service returned ' + response.status + '.';
+      throw new Error(message);
+    }
+    return payload || {};
+  }
+
+  function updateUrl(id, replace) {
+    const url = new URL(window.location.href);
+    if (id) url.searchParams.set('room', id);
+    else url.searchParams.delete('room');
+    window.history[replace ? 'replaceState' : 'pushState']({}, '', url.toString());
+  }
+
+  function startRoom(id) {
+    state.roomId = id;
+    state.room = null;
+    state.error = '';
+    state.loading = true;
+    state.token = readToken(id);
+    updateUrl(id, false);
+    render();
+    window.clearInterval(state.pollTimer);
+    refreshRoom(false);
+    state.pollTimer = window.setInterval(function () { refreshRoom(true); }, POLL_MS);
+  }
+
+  async function refreshRoom(silent) {
+    if (!state.roomId) return;
+    if (!silent) {
+      state.loading = true;
+      render();
+    }
+    try {
+      const payload = await request('GET', { id: state.roomId });
+      if (!payload.room) throw new Error('The room service returned no room data.');
+      state.room = payload.room;
+      if (payload.token) storeAuth(state.roomId, payload.token, payload.room.role);
+      state.error = '';
+      state.loading = false;
+      if (state.replaying && state.replayIndex >= state.room.events.length) finishReplay();
+      render();
+    } catch (error) {
+      state.loading = false;
+      state.error = error.message || 'The room could not be loaded.';
+      if (state.room) render();
+      else renderRoomError();
+    }
+  }
+
+  function renderLoading() {
+    app.replaceChildren();
+    const outer = el('section', 'loading-view');
+    const card = el('div', 'loading-card panel');
+    card.append(el('div', 'loading-orbit'), el('h1', '', 'Opening the room…'), el('p', '', 'Checking the latest offers and who is here.'));
+    outer.append(card);
+    app.append(outer);
+  }
+
+  function renderRoomError() {
+    app.replaceChildren();
+    const outer = el('section', 'loading-view');
+    const card = el('div', 'error-view panel');
+    card.append(el('div', 'empty-spark', '!'), el('h1', '', state.error || 'Room unavailable'), el('p', '', 'The rooms service may not be configured yet, or this room link may have expired. Your browser has not created a substitute room.'), button('Try again', 'primary-button', function () { refreshRoom(false); }));
+    app.append(outer);
+    outer.append(card);
+  }
+
+  function renderHome() {
+    app.replaceChildren();
+    const layout = el('div', 'home-layout');
+    const intro = el('section', 'home-copy');
+    intro.append(el('p', 'eyebrow', 'A SMALL ROOM FOR BETTER DEALS'));
+    const heading = el('h1');
+    heading.append(document.createTextNode('The first number is '), el('em', '', 'just a start.'), document.createTextNode(''));
+    intro.append(heading, el('p', 'home-lede', 'Set your terms, invite bidders, and find the rate that works for both sides. Keep the whole conversation in one private room.'));
+    const steps = el('ol', 'process-list');
+    [['01', 'Set your terms'], ['02', 'Share the room'], ['03', 'Agree together']].forEach(function (item) {
+      const li = el('li');
+      li.append(el('span', 'process-number', item[0]), document.createTextNode(item[1]));
+      steps.append(li);
+    });
+    intro.append(steps);
+
+    const stack = el('section', 'entry-stack');
+    const create = el('div', 'create-panel panel');
+    const top = el('div', 'panel-top');
+    const titleGroup = el('div');
+    titleGroup.append(el('p', 'panel-kicker', 'FOR THE BUYER'), el('h2', 'panel-title', 'Open a negotiation room'));
+    top.append(titleGroup, el('span', 'top-stamp', 'PRIVATE BY LINK'));
+    create.append(top);
+    const form = el('form', 'form-grid');
+    const title = inputField('text', 'e.g. Monthly office cleaning', 'title', { required: true, autocomplete: 'organization-title' });
+    const budget = moneyField('TARGET PRICE', '850', 'budget');
+    const name = inputField('text', 'Optional', 'name', { autocomplete: 'name' });
+    form.append(labelForInput('WHAT ARE YOU PRICING?', title, 'wide'), budget.wrapper, labelForInput('YOUR NAME', name));
+    const submit = button('Open my room', 'primary-button create-submit', null, false);
+    submit.type = 'submit';
+    submit.append(el('span', 'button-arrow', '↗'));
+    form.append(submit);
+    form.addEventListener('submit', async function (event) {
+      event.preventDefault();
+      if (state.busy) return;
+      const cleanTitle = title.value.trim();
+      const amount = Number(budget.input.value);
+      if (!cleanTitle || !Number.isInteger(amount) || amount < 1) return;
+      await createRoom({ title: cleanTitle, name: name.value.trim(), budget: amount, practice: false }, submit, 'Opening your room…');
+    });
+    create.append(form, el('p', 'microcopy', 'You hold the buyer key. Share the link only with people you want in the room.'));
+
+    const divider = el('div', 'entry-divider', 'OR START WITH A SAMPLE');
+    const sample = button('', 'sample-card', function () {
+      const optionalName = name.value.trim();
+      createRoom({ title: 'Weekend catering pop-up', name: optionalName, budget: 600, practice: true }, sample, 'Building practice room…');
+    });
+    sample.append(el('span', 'sample-icon', '↔'));
+    const sampleCopy = el('span', 'sample-copy');
+    sampleCopy.append(el('strong', '', 'Try a fictional room'), el('span', '', 'PRACTICE ONLY · ONE TAP · NO PROFILE NEEDED'));
+    sample.append(sampleCopy, el('span', 'sample-arrow', '→'));
+    stack.append(create, divider, sample);
+
+    const join = el('div', 'join-line');
+    const roomInput = inputField('text', 'Paste a room link or code', 'room', { autocomplete: 'off' });
+    roomInput.setAttribute('aria-label', 'Paste a room link or room ID');
+    const openButton = button('Open room', 'quiet-button', function () { openRoomFromValue(roomInput.value); });
+    roomInput.addEventListener('keydown', function (event) { if (event.key === 'Enter') { event.preventDefault(); openRoomFromValue(roomInput.value); } });
+    join.append(roomInput, openButton);
+    stack.append(join);
+
+    layout.append(intro, stack);
+    app.append(layout);
+  }
+
+  async function createRoom(data, sourceButton, busyLabel) {
+    if (state.busy) return;
+    state.busy = true;
+    const oldLabel = sourceButton.textContent;
+    sourceButton.disabled = true;
+    sourceButton.textContent = busyLabel;
+    try {
+      const payload = await request('POST', Object.assign({ action: 'create' }, data));
+      if (!payload.room || !payload.room.id) throw new Error('Room service did not return a room ID.');
+      state.room = payload.room;
+      storeAuth(payload.room.id, payload.token || '', payload.room.role || 'buyer');
+      startRoom(payload.room.id);
+      showToast(data.practice ? 'Fictional practice room ready.' : 'Your room is open.');
+    } catch (error) {
+      showToast(error.message || 'Could not create the room.');
+      sourceButton.disabled = false;
+      sourceButton.textContent = oldLabel;
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  function openRoomFromValue(value) {
+    let id = String(value || '').trim();
+    if (!id) return showToast('Paste a room link or room ID first.');
+    try {
+      if (/^https?:\/\//i.test(id)) id = new URL(id).searchParams.get('room') || id;
+    } catch (_) { /* Keep the pasted value so the service can explain it. */ }
+    id = id.replace(/^room=/, '').trim();
+    if (!id) return showToast('That link does not contain a room ID.');
+    startRoom(id);
+  }
+
+  function roleOf(room) { return room && (room.role === 'buyer' || room.role === 'seller') ? room.role : 'spectator'; }
+
+  function renderRoom() {
+    if (state.loading && !state.room) return renderLoading();
+    if (!state.room) return renderRoomError();
+    app.replaceChildren();
+    const page = el('div', 'room-page');
+    const toolbar = el('div', 'room-toolbar');
+    const home = el('button', 'back-link', '← Back to Counteroffer');
+    home.type = 'button';
+    home.addEventListener('click', function () {
+      window.clearInterval(state.pollTimer);
+      state.roomId = '';
+      state.room = null;
+      state.error = '';
+      updateUrl('', false);
+      renderHome();
+    });
+    const tools = el('div', 'room-toolbar-right');
+    const roomShort = String(state.room.id || state.roomId).slice(0, 8).toUpperCase();
+    tools.append(el('span', 'room-index', 'ROOM / ' + roomShort));
+    tools.append(button('Copy room link', 'copy-button', copyRoomLink));
+    toolbar.append(home, tools);
+    page.append(toolbar);
+    if (state.error) page.append(renderErrorBanner());
+    page.append(renderRoomHeader());
+
+    const columns = el('div', 'room-columns');
+    const mainCol = el('section', 'room-main-column');
+    const sideCol = el('aside', 'room-side-column');
+    mainCol.append(renderMarket());
+
+    const role = roleOf(state.room);
+    if (state.room.phase === 'accepted') {
+      sideCol.append(renderAccepted());
+      sideCol.append(renderActivity());
+      sideCol.append(renderPracticeNote());
+    } else {
+      if (role === 'spectator' && state.room.phase === 'open') sideCol.append(renderJoinBox());
+      else if (role === 'buyer') sideCol.append(renderCounterBox());
+      else sideCol.append(renderRoleNote());
+      if (state.room.phase === 'offered' && role !== 'spectator') sideCol.append(renderAcceptBox());
+      sideCol.append(renderActivity());
+      if (role !== 'buyer' && state.room.phase === 'open') sideCol.append(renderPracticeNote());
+    }
+    columns.append(mainCol, sideCol);
+    page.append(columns);
+    app.append(page);
+  }
+
+  function renderRoomHeader() {
+    const room = state.room;
+    const head = el('section', 'room-head');
+    const content = el('div', 'room-heading-wrap');
+    content.append(el('p', 'eyebrow', room.practice ? 'FICTIONAL PRACTICE ROOM' : 'PRIVATE NEGOTIATION'));
+    const heading = el('h1', 'room-title', room.title || 'Untitled room');
+    content.append(heading);
+    const meta = el('div', 'room-meta');
+    meta.append(el('span', 'room-meta-chip', roleLabel(room)));
+    if (room.practice) meta.append(el('span', 'room-meta-chip practice', 'PRACTICE · SIMULATED TERMS'));
+    if (Number.isFinite(Number(room.viewers))) meta.append(el('span', 'room-meta-chip', 'ABOUT ' + Number(room.viewers) + ' HERE'));
+    head.append(content, el('div', 'room-live')); 
+    head.lastChild.append(el('span', 'status-pip'), el('span', '', room.phase === 'accepted' ? 'AGREED' : (state.error ? 'RECONNECTING' : 'LIVE')));
+    content.append(meta);
+    return head;
+  }
+
+  function roleLabel(room) {
+    const role = roleOf(room);
+    if (role === 'buyer') return 'BUYER KEY ACTIVE';
+    if (role === 'seller') return 'BIDDER KEY ACTIVE';
+    return 'VIEWING · JOIN TO BID';
+  }
+
+  function renderMarket() {
+    const room = state.room;
+    const panel = el('section', 'market-panel panel');
+    const head = el('div', 'section-head');
+    const group = el('div');
+    group.append(el('p', 'section-label', 'THE FLOOR'), el('h2', '', room.phase === 'accepted' ? 'Agreed rate' : 'Offers on the table'));
+    const offers = Array.isArray(room.offers) ? room.offers : [];
+    head.append(group, el('span', 'offer-count', offers.length + (offers.length === 1 ? ' OFFER' : ' OFFERS')));
+    panel.append(head);
+    if (!offers.length) {
+      const empty = el('div', 'empty-market');
+      empty.append(el('span', 'empty-spark', '↔'), el('strong', '', 'A clear floor.'), el('p', '', room.phase === 'open' ? 'The first bidder sets the pace. Share the room link or add an opening rate.' : 'The room is waiting for its next move.'));
+      panel.append(empty);
+      return panel;
+    }
+    const list = el('div', 'offer-list');
+    offers.forEach(function (offer) {
+      const row = el('article', 'offer-row');
+      const nameGroup = el('div');
+      nameGroup.append(el('div', 'offer-name', offer.name || 'A bidder'), el('span', 'offer-kind', offer.name && offer.name === room.buyerName ? 'BUYER COUNTER' : 'OPENING ASK'));
+      row.append(nameGroup, el('div', 'offer-amount', fmtMoney(offer.amount)));
+      if (offer.isDemo) row.append(el('span', 'offer-demo', 'PRACTICE'));
+      else row.append(el('span', 'offer-demo', 'RATE'));
+      list.append(row);
+    });
+    panel.append(list);
+    return panel;
+  }
+
+  function renderJoinBox() {
+    const box = el('section', 'bidder-box panel');
+    box.append(el('p', 'panel-kicker', 'TAKE A PLACE ON THE FLOOR'), el('h2', 'panel-title', 'Join as a bidder'));
+    const form = el('form', 'compact-form');
+    const name = inputField('text', 'Your name or shop', 'name', { required: true, autocomplete: 'name' });
+    const floor = moneyField('YOUR FLOOR', 'Minimum rate', 'floor');
+    const ask = moneyField('OPENING ASK', 'Your first rate', 'ask');
+    form.append(labelForInput('BIDDER NAME', name), floor.wrapper, ask.wrapper);
+    const actions = el('div', 'form-actions');
+    const submit = button('Join and post your rate', 'primary-button', null, false);
+    submit.type = 'submit';
+    submit.append(el('span', 'button-arrow', '↗'));
+    actions.append(submit);
+    const practice = button('Practice first with this profile →', 'practice-action', function () {
+      createRoom({ title: 'Weekend catering pop-up', name: name.value.trim(), budget: positiveInteger(floor.input.value) || 600, practice: true }, practice, 'Opening practice…');
+    }, true);
+    practice.dataset.practice = 'true';
+    actions.append(practice);
+    form.append(actions, el('p', 'form-hint', 'Your floor stays private. Only your opening ask appears in the room.'));
+    [name, floor.input, ask.input].forEach(function (input) {
+      input.addEventListener('input', function () { practice.disabled = !(name.value.trim() && positiveInteger(floor.input.value) && positiveInteger(ask.input.value)); });
+    });
+    form.addEventListener('submit', async function (event) {
+      event.preventDefault();
+      if (state.busy) return;
+      if (!name.value.trim() || !positiveInteger(floor.input.value) || !positiveInteger(ask.input.value)) return;
+      state.busy = true;
+      toggleButton(submit, true, 'Joining the room…');
+      try {
+        const payload = await request('POST', { action: 'join', id: state.roomId, name: name.value.trim(), floor: positiveInteger(floor.input.value), ask: positiveInteger(ask.input.value) });
+        useActionResult(payload);
+        showToast('Your opening rate is on the floor.');
+      } catch (error) {
+        state.error = error.message || 'Could not join the room.';
+        renderRoom();
+      } finally { state.busy = false; }
+    });
+    box.append(form);
+    return box;
+  }
+
+  function renderCounterBox() {
+    const box = el('section', 'counter-box panel');
+    box.append(el('p', 'panel-kicker', 'YOUR MOVE AS BUYER'), el('h2', 'panel-title', 'Ask for a counter'));
+    const copy = state.room.offers && state.room.offers.length ? 'Enter the rate you would meet. Bidders can decide whether it works.' : 'A bidder needs to post an opening ask before you can make a counter.';
+    box.append(el('p', 'microcopy', copy));
+    const form = el('form', 'form-grid');
+    const amount = moneyField('YOUR COUNTER RATE', 'Enter a rate', 'amount');
+    form.append(amount.wrapper);
+    const submit = button('Send counter', 'primary-button', null, !(state.room.offers && state.room.offers.length));
+    submit.type = 'submit';
+    submit.append(el('span', 'button-arrow', '↗'));
+    form.append(submit);
+    form.addEventListener('submit', async function (event) {
+      event.preventDefault();
+      if (state.busy || !positiveInteger(amount.input.value)) return;
+      await submitAction({ action: 'counter', id: state.roomId, token: state.token || readToken(state.roomId), amount: positiveInteger(amount.input.value) }, submit, 'Sending counter…', 'Counter sent to the room.');
+    });
+    box.append(form);
+    return box;
+  }
+
+  function renderRoleNote() {
+    const note = el('section', 'role-note panel');
+    if (roleOf(state.room) === 'seller') {
+      note.append(el('h2', 'note-title', 'You are in the room.'), el('p', '', 'Your rate is visible to the buyer. Watch for a counter, then confirm the agreement if it works for you.'), el('span', 'note-tag', 'BIDDER VIEW'));
+    } else {
+      note.append(el('h2', 'note-title', 'Room is in motion.'), el('p', '', 'You are viewing this room. Ask the buyer for an invite if you want to take part in the negotiation.'), el('span', 'note-tag', 'SPECTATOR VIEW'));
+    }
+    return note;
+  }
+
+  function renderAcceptBox() {
+    const box = el('section', 'accept-panel panel');
+    box.append(el('p', 'panel-kicker', 'AGREEMENT READY'), el('h2', 'panel-title', 'Confirm the current rate'), el('p', '', 'If this is the number you both want, confirm it to close the room.'));
+    const submit = button('Confirm this agreement', 'primary-button', async function () {
+      if (state.busy) return;
+      await submitAction({ action: 'accept', id: state.roomId, token: state.token || readToken(state.roomId) }, submit, 'Confirming…', 'Agreement confirmed.');
+    });
+    submit.append(el('span', 'button-arrow', '✓'));
+    box.append(submit);
+    return box;
+  }
+
+  function renderAccepted() {
+    const room = state.room;
+    const winner = room.winner || {};
+    const panel = el('section', 'accepted-panel panel');
+    panel.append(el('p', 'panel-kicker', 'AGREEMENT CONFIRMED'), el('h2', '', 'That’s a deal.'), el('div', 'accepted-rate', fmtMoney(winner.amount)));
+    panel.append(el('div', 'accepted-name', winner.name ? 'WITH ' + winner.name.toUpperCase() : 'THE RATE IS LOCKED IN'));
+    if (room.practice && Number.isFinite(Number(room.savings))) panel.append(el('div', 'saving-chip', fmtMoney(room.savings) + ' SIMULATED SAVING'));
+    const controls = el('div', 'replay-controls');
+    if (state.replaying) {
+      controls.append(button('Skip replay', 'outline-button', function () { finishReplay(); renderRoom(); }));
+    } else {
+      controls.append(button('Replay the room', 'outline-button', startReplay));
+    }
+    panel.append(controls, button('Try a practice room →', 'practice-after', function () {
+      createRoom({ title: 'Weekend catering pop-up', name: state.room.buyerName || '', budget: 600, practice: true }, panel.lastChild, 'Opening practice…');
+    }));
+    return panel;
+  }
+
+  function renderPracticeNote() {
+    const note = el('section', 'role-note panel');
+    note.append(el('h2', 'note-title', 'Room still warming up?'), el('p', '', 'Try a fictional practice room while the first rates come in. The sample is clearly marked and stays simulated.'), button('Open a practice room →', 'practice-after', function () {
+      const name = state.room.buyerName || '';
+      createRoom({ title: 'Weekend catering pop-up', name: name, budget: 600, practice: true }, note.lastChild, 'Opening practice…');
+    }));
+    return note;
+  }
+
+  function renderActivity() {
+    const panel = el('section', 'activity-panel panel');
+    const head = el('div', 'section-head');
+    const group = el('div');
+    group.append(el('p', 'section-label', 'ROOM NOTES'), el('h2', '', 'Conversation ledger'));
+    head.append(group, el('span', 'offer-count', state.replaying ? 'REPLAYING' : 'LIVE'));
+    panel.append(head);
+    const events = Array.isArray(state.room.events) ? state.room.events : [];
+    if (!events.length) {
+      panel.append(el('div', 'activity-empty', 'The ledger will show each room move as it happens.'));
+      return panel;
+    }
+    const list = el('ol', 'activity-list');
+    events.forEach(function (event, index) {
+      const item = el('li', 'activity-item' + (state.replaying && index === state.replayIndex ? ' active' : ''));
+      const label = event.label || 'ROOM UPDATE';
+      item.append(el('span', 'activity-time', label), el('p', 'activity-text', event.text || 'An update was recorded.'));
+      list.append(item);
+    });
+    panel.append(list);
+    return panel;
+  }
+
+  function renderErrorBanner() {
+    const banner = el('div', 'error-banner');
+    const text = el('div');
+    text.append(el('strong', '', 'ROOM UPDATE PAUSED'), document.createTextNode(state.error));
+    banner.append(text, button('Retry', '', function () { refreshRoom(false); }));
+    return banner;
+  }
+
+  async function copyRoomLink() {
+    const link = new URL(window.location.href);
+    link.searchParams.set('room', state.roomId);
+    try {
+      await navigator.clipboard.writeText(link.toString());
+    } catch (_) {
+      const fallback = document.createElement('textarea');
+      fallback.value = link.toString();
+      fallback.setAttribute('readonly', '');
+      fallback.style.position = 'fixed';
+      fallback.style.opacity = '0';
+      document.body.append(fallback);
+      fallback.select();
+      const copied = document.execCommand('copy');
+      fallback.remove();
+      if (!copied) return showToast('Copy was blocked. Select the room URL in your address bar.');
+    }
+    showToast('Room link copied.');
+  }
+
+  async function submitAction(payload, submit, busyLabel, successMessage) {
+    state.busy = true;
+    toggleButton(submit, true, busyLabel);
+    try {
+      const result = await request('POST', payload);
+      useActionResult(result);
+      showToast(successMessage);
+    } catch (error) {
+      state.error = error.message || 'That room move did not go through.';
+      renderRoom();
+    } finally { state.busy = false; }
+  }
+
+  function toggleButton(node, disabled, label) {
+    node.disabled = disabled;
+    if (label) node.textContent = label;
+  }
+
+  function useActionResult(payload) {
+    if (payload.token) storeAuth(state.roomId, payload.token, payload.room && payload.room.role);
+    if (payload.room) {
+      state.room = payload.room;
+      state.error = '';
+      state.loading = false;
+      renderRoom();
+    } else {
+      refreshRoom(false);
+    }
+  }
+
+  function positiveInteger(value) {
+    const number = Number(value);
+    return Number.isInteger(number) && number > 0 ? number : 0;
+  }
+
+  function startReplay() {
+    const events = Array.isArray(state.room.events) ? state.room.events : [];
+    if (!events.length) return showToast('There are no room notes to replay yet.');
+    window.clearTimeout(state.replayTimer);
+    state.replaying = true;
+    state.replayIndex = 0;
+    renderRoom();
+    advanceReplay();
+  }
+
+  function advanceReplay() {
+    if (!state.replaying) return;
+    const events = Array.isArray(state.room.events) ? state.room.events : [];
+    if (state.replayIndex >= events.length - 1) {
+      state.replayTimer = window.setTimeout(finishReplay, 1600);
+      return;
+    }
+    state.replayTimer = window.setTimeout(function () {
+      state.replayIndex += 1;
+      renderRoom();
+      advanceReplay();
+    }, 1100);
+  }
+
+  function finishReplay() {
+    window.clearTimeout(state.replayTimer);
+    state.replaying = false;
+    state.replayIndex = -1;
+  }
+
+  function render() {
+    if (!state.roomId) renderHome();
+    else if (state.loading && !state.room) renderLoading();
+    else renderRoom();
+  }
+
+  window.addEventListener('popstate', function () {
+    const nextId = new URLSearchParams(window.location.search).get('room') || '';
+    if (nextId === state.roomId) return;
+    window.clearInterval(state.pollTimer);
+    state.roomId = nextId;
+    state.room = null;
+    state.token = readToken(nextId);
+    state.error = '';
+    if (nextId) {
+      state.loading = true;
+      refreshRoom(false);
+      state.pollTimer = window.setInterval(function () { refreshRoom(true); }, POLL_MS);
+    } else {
+      state.loading = false;
+      renderHome();
+    }
+  });
+
+  if (state.roomId) {
+    state.token = readToken(state.roomId);
+    state.loading = true;
+    renderLoading();
+    refreshRoom(false);
+    state.pollTimer = window.setInterval(function () { refreshRoom(true); }, POLL_MS);
+  } else {
+    renderHome();
+  }
+}());
